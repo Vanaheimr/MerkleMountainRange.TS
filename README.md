@@ -8,12 +8,6 @@
 Append-only Merkle Mountain Range (MMR) library for tamper-evident append-only log files with ECDSA/EdDSA/Post-Quantum signatures, RFC 3161 trusted timestamping, and RFC 4998 long-term validation.
 Implemented in pure-TypeScript [`@noble/*`](https://paulmillr.com/noble/) cryptography (`@noble/hashes`, `@noble/curves`, `@noble/post-quantum`) — running across Node.js 24.11+, Deno, Bun, and modern browsers.
 
-## Installation
-
-```bash
-npm install @vanaheimr/mmr
-```
-
 ## Features
 
 - **MMR Core**: 1-based canonical post-order positions (`MmrPosition`), SHA-256 4-tag domain separation (`0x00` Leaf, `0x01` Internal, `0x02` Bag, `0x03` Root), `InMemoryMmrStore`, `FileMmrStore` (`VHRMMR01`) with crash-truncation of incomplete peak rollups, inclusion proofs (current & historical), and consistency proofs.
@@ -33,12 +27,11 @@ Sibling implementations tested for byte-for-byte interoperability:
 - **Rust**: [Vanaheimr/MerkleMountainRange.RS](https://github.com/Vanaheimr/MerkleMountainRange.RS)
 
 
-## Entrypoints
+## Installation
 
-- **`@vanaheimr/mmr`** (`"browser"` / `"default"` or `@vanaheimr/mmr/browser`): 100% browser-safe core (`MmrPosition`, `Sha256MmrHasher`, `InMemoryMmrStore`, `MerkleMountainRange`, `FrameFormat`, `SnapshotRecord`, `SignedSnapshot`, `NobleLocalSigner`/`Verifier`, `x509`, `Rfc3161TimestampClient`, `SnapshotSigner`/`Verifier`, `EvidenceRecord`) with zero `node:*` imports or `Buffer` usage (verified via `tsconfig.browser.json`).
-- **`@vanaheimr/mmr`** (`"node"` or `@vanaheimr/mmr/node`): Full Node.js API adding `FileMmrStore`, `SecureLog`, `RotatingSecureLog`, `AsyncSecureLog`, `ReplayProtectionStore`, and filesystem PEM/snapshot/ERS helpers.
-- **`vmmr`** CLI (`bin`): `selftest`, `info`, `verify`, `sign`, `verify-snapshot`, `keygen`, `ers`.
-
+```bash
+npm install @vanaheimr/mmr
+```
 
 ## Build, Lint & Test
 
@@ -51,4 +44,10 @@ npm run test:coverage
 npm run selftest
 npm run verify
 ```
+
+## Entrypoints
+
+- **`@vanaheimr/mmr`** (`"browser"` / `"default"` or `@vanaheimr/mmr/browser`): 100% browser-safe core (`MmrPosition`, `Sha256MmrHasher`, `InMemoryMmrStore`, `MerkleMountainRange`, `FrameFormat`, `SnapshotRecord`, `SignedSnapshot`, `NobleLocalSigner`/`Verifier`, `x509`, `Rfc3161TimestampClient`, `SnapshotSigner`/`Verifier`, `EvidenceRecord`) with zero `node:*` imports or `Buffer` usage (verified via `tsconfig.browser.json`).
+- **`@vanaheimr/mmr`** (`"node"` or `@vanaheimr/mmr/node`): Full Node.js API adding `FileMmrStore`, `SecureLog`, `RotatingSecureLog`, `AsyncSecureLog`, `ReplayProtectionStore`, and filesystem PEM/snapshot/ERS helpers.
+- **`vmmr`** CLI (`bin`): `selftest`, `info`, `verify`, `sign`, `verify-snapshot`, `keygen`, `ers`.
 
