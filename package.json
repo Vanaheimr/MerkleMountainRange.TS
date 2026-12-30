@@ -28,7 +28,7 @@
     "selftest": "npm run build && node dist/src/cli/main.js selftest"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=24.11.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

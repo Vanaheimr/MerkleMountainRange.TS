@@ -3,7 +3,7 @@
 [![CI](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/ci.yml)
 [![Nightly](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/nightly.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/nightly.yml)
 
-Wire-format compatible TypeScript port of [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET) for tamper-evident append-only logs, powered by audited pure-TypeScript [`@noble/*`](https://paulmillr.com/noble/) cryptography (`@noble/hashes`, `@noble/curves`, `@noble/post-quantum`) — running across Node.js 20+, Deno, Bun, and modern browsers without requiring OpenSSL 3.5+ or native bindings.
+Wire-format compatible TypeScript port of [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET) for tamper-evident append-only logs, powered by audited pure-TypeScript [`@noble/*`](https://paulmillr.com/noble/) cryptography (`@noble/hashes`, `@noble/curves`, `@noble/post-quantum`) — running across Node.js 24.11+, Deno, Bun, and modern browsers without requiring OpenSSL 3.5+ or native bindings.
 
 ## Features
 
