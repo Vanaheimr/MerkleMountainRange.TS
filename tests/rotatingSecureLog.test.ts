@@ -99,4 +99,36 @@ describe("RotatingSecureLog", () => {
     expect(reopened.verifyChain()).toBe(false);
     reopened.close();
   });
+
+  it("rejects middle-segment deletion in both verifyChain and verifyChainReadOnly", () => {
+    const policy = { maxEntriesPerSegment: 3n, maxBytesPerSegment: 1024 * 1024 };
+    {
+      const rlog = RotatingSecureLog.open(dir, { policy });
+      for (let i = 0; i < 12; i++) rlog.append(`mid-ev-${i}`);
+      expect(rlog.getSegmentIds().length).toBeGreaterThanOrEqual(4);
+      expect(rlog.verifyChain()).toBe(true);
+      rlog.close();
+    }
+
+    expect(RotatingSecureLog.verifyChainReadOnly(dir)).toEqual({
+      verified: true,
+      segmentCount: expect.any(Number),
+    });
+
+    // Delete middle segment seg-000001
+    fs.rmSync(path.join(dir, "seg-000001"), { recursive: true, force: true });
+
+    const roCheck = RotatingSecureLog.verifyChainReadOnly(dir);
+    expect(roCheck.verified).toBe(false);
+
+    const reopened = RotatingSecureLog.open(dir, { policy });
+    expect(reopened.verifyChain()).toBe(false);
+    reopened.close();
+  });
+
+  it("verifyChainReadOnly fails on nonexistent directory without creating it", () => {
+    const missing = path.join(dir, "does-not-exist");
+    expect(() => RotatingSecureLog.verifyChainReadOnly(missing)).toThrow();
+    expect(fs.existsSync(missing)).toBe(false);
+  });
 });

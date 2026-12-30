@@ -1,6 +1,7 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { ed448 } from "@noble/curves/ed448.js";
 import { p256, p384, p521 } from "@noble/curves/nist.js";
+import { sha512 } from "@noble/hashes/sha2.js";
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import {
   slh_dsa_sha2_128f,
@@ -12,6 +13,8 @@ import {
 } from "@noble/post-quantum/slh-dsa.js";
 import { InvalidDataError } from "../core/store.js";
 import {
+  asciiEncode,
+  bytesEqual,
   decodeOid,
   derAlgorithmIdentifier,
   derBitString,
@@ -47,6 +50,7 @@ export interface LocalSigner {
   sign(data: Uint8Array): Uint8Array;
   signAsync(data: Uint8Array, signal?: AbortSignal): Promise<Uint8Array>;
   toVerifier(): LocalVerifier;
+  close?(): void;
 }
 
 const OID_EC_PUBLIC_KEY = "1.2.840.10045.2.1";
@@ -201,14 +205,22 @@ export class NobleLocalVerifier implements LocalVerifier {
       throw new InvalidDataError("Unexpected unused bits in SPKI BIT STRING.");
     }
     const detected = detectAlgFromAlgId(fields[0]);
-    let alg = detected;
+    if (SignatureAlgorithmInfo.isHybrid(detected)) {
+      throw new InvalidDataError(
+        `SPKI contains hybrid algorithm ${detected}; use HybridLocalVerifier or LocalVerifierFactory.`,
+      );
+    }
     if (expectedOid) {
       const exp = SignatureAlgorithmInfo.fromOid(expectedOid);
       if (!exp) throw new Error(`Unknown signature algorithm OID: ${expectedOid}`);
-      alg = exp;
+      if (detected !== exp) {
+        throw new InvalidDataError(
+          `SPKI public key algorithm ${detected} does not match expected ${exp} (${expectedOid}).`,
+        );
+      }
     }
     const pubBytes = Uint8Array.from(fields[1].content.subarray(1));
-    return new NobleLocalVerifier(alg, pubBytes);
+    return new NobleLocalVerifier(detected, pubBytes);
   }
 
   static fromSpkiPem(pem: string, expectedOid?: string): NobleLocalVerifier {
@@ -227,7 +239,7 @@ export class NobleLocalVerifier implements LocalVerifier {
 export class NobleLocalSigner implements LocalSigner {
   readonly algorithm: SignatureAlgorithm;
   readonly algorithmOid: string;
-  readonly secretKeyBytes: Uint8Array;
+  private readonly secretKeyBytes: Uint8Array;
   readonly publicKeyBytes: Uint8Array;
   readonly certificateDer: Uint8Array | null;
   /** Optional 32-byte seed for ML-DSA RFC 9881 compact PKCS#8 export. */
@@ -246,6 +258,12 @@ export class NobleLocalSigner implements LocalSigner {
     this.publicKeyBytes = Uint8Array.from(params.publicKeyBytes);
     this.certificateDer = params.certificateDer ? Uint8Array.from(params.certificateDer) : null;
     this.mlDsaSeed = params.mlDsaSeed ? Uint8Array.from(params.mlDsaSeed) : null;
+  }
+
+  /** Zeroizes secret key material in memory. */
+  close(): void {
+    this.secretKeyBytes.fill(0);
+    this.mlDsaSeed?.fill(0);
   }
 
   sign(data: Uint8Array): Uint8Array {
@@ -407,12 +425,17 @@ export class NobleLocalSigner implements LocalSigner {
     }
 
     const detected = detectAlgFromAlgId(fields[1]);
-    const alg = options.expectedAlgorithm ?? detected;
-    if (options.expectedAlgorithm && detected !== options.expectedAlgorithm) {
-      if (!(SignatureAlgorithmInfo.isEcdsa(detected) && SignatureAlgorithmInfo.isEcdsa(options.expectedAlgorithm))) {
-        throw new Error(`PEM key algorithm ${detected} does not match expected ${options.expectedAlgorithm}.`);
-      }
+    if (SignatureAlgorithmInfo.isHybrid(detected)) {
+      throw new InvalidDataError(
+        `PKCS#8 contains hybrid algorithm ${detected}; use HybridLocalSigner or LocalSignerFactory.`,
+      );
     }
+    if (options.expectedAlgorithm && detected !== options.expectedAlgorithm) {
+      throw new Error(
+        `PEM key algorithm ${detected} does not match expected ${options.expectedAlgorithm}.`,
+      );
+    }
+    const alg = detected;
 
     const privOctets = fields[2].content;
 
@@ -555,17 +578,31 @@ export class NobleLocalSigner implements LocalSigner {
     const ecBlock = blocks.find((b) => b.type === "EC PRIVATE KEY");
     if (ecBlock) {
       const ecSeq = parseDer(ecBlock.der);
+      if (ecSeq.tag !== TAG_SEQUENCE) throw new InvalidDataError("Invalid SEC1 EC PRIVATE KEY.");
       const ecFields = ecSeq.children();
-      let alg = options.expectedAlgorithm ?? null;
+      if (ecFields.length < 2 || ecFields[1].tag !== TAG_OCTET_STRING) {
+        throw new InvalidDataError("Missing EC private key octets in SEC1 key.");
+      }
+      let detectedAlg: SignatureAlgorithm | null = null;
       for (const f of ecFields) {
         if (f.tagClass === 2 && f.tagNumber === 0) {
-          const curveOid = decodeOid(f.children()[0].content);
-          if (curveOid === OID_SECP256R1) alg = SignatureAlgorithm.EcdsaP256Sha256;
-          else if (curveOid === OID_SECP384R1) alg = SignatureAlgorithm.EcdsaP384Sha384;
-          else if (curveOid === OID_SECP521R1) alg = SignatureAlgorithm.EcdsaP521Sha512;
+          const inner = f.children();
+          if (inner.length === 0) throw new InvalidDataError("Empty SEC1 curve parameters.");
+          const curveOid = decodeOid(inner[0].content);
+          if (curveOid === OID_SECP256R1) detectedAlg = SignatureAlgorithm.EcdsaP256Sha256;
+          else if (curveOid === OID_SECP384R1) detectedAlg = SignatureAlgorithm.EcdsaP384Sha384;
+          else if (curveOid === OID_SECP521R1) detectedAlg = SignatureAlgorithm.EcdsaP521Sha512;
         }
       }
-      if (!alg) throw new InvalidDataError("Cannot determine curve from SEC1 EC PRIVATE KEY.");
+      if (detectedAlg && options.expectedAlgorithm && detectedAlg !== options.expectedAlgorithm) {
+        throw new Error(
+          `PEM key algorithm ${detectedAlg} does not match expected ${options.expectedAlgorithm}.`,
+        );
+      }
+      const alg = detectedAlg ?? options.expectedAlgorithm ?? null;
+      if (!alg || !SignatureAlgorithmInfo.isEcdsa(alg)) {
+        throw new InvalidDataError("Cannot determine curve from SEC1 EC PRIVATE KEY.");
+      }
       const { curve, scalarLen } = ecdsaCurveInfo(alg);
       const secretKey = padLeft(ecFields[1].content, scalarLen);
       return new NobleLocalSigner({
@@ -579,31 +616,403 @@ export class NobleLocalSigner implements LocalSigner {
   }
 }
 
-export class BrowserLocalSignerFactory {
-  static generate(algorithm: SignatureAlgorithm): NobleLocalSigner {
-    return NobleLocalSigner.generate(algorithm);
+// ---------------- Hybrid (Classical + Post-Quantum) Signatures (VHRHYB01) ----------------
+
+const HYBRID_MAGIC = asciiEncode("VHRHYB01");
+
+/**
+ * Computes the domain-separated hybrid pre-image per SPEC.md §5.3:
+ *   M' = ASCII("VHRHYB01") || uint16_be(len(hybridOid)) || ASCII(hybridOid) || SHA-512(message)
+ */
+export function buildHybridPreImage(hybridOid: string, message: Uint8Array): Uint8Array {
+  const oidBytes = asciiEncode(hybridOid);
+  if (oidBytes.length > 0xffff) {
+    throw new RangeError(`Hybrid OID too long (${oidBytes.length} bytes).`);
+  }
+  const digest = sha512(message);
+  const out = new Uint8Array(HYBRID_MAGIC.length + 2 + oidBytes.length + digest.length);
+  const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  let pos = 0;
+  out.set(HYBRID_MAGIC, pos);
+  pos += HYBRID_MAGIC.length;
+  dv.setUint16(pos, oidBytes.length, false);
+  pos += 2;
+  out.set(oidBytes, pos);
+  pos += oidBytes.length;
+  out.set(digest, pos);
+  return out;
+}
+
+/**
+ * Pure-TypeScript hybrid (Classical + Post-Quantum) verifier implementing VHRHYB01.
+ * Both classical and post-quantum component signatures MUST verify over the domain-separated pre-image.
+ */
+export class HybridLocalVerifier implements LocalVerifier {
+  readonly algorithm: SignatureAlgorithm;
+  readonly algorithmOid: string;
+  readonly classicalVerifier: NobleLocalVerifier;
+  readonly pqcVerifier: NobleLocalVerifier;
+
+  constructor(
+    algorithm: SignatureAlgorithm,
+    classicalVerifier: NobleLocalVerifier,
+    pqcVerifier: NobleLocalVerifier,
+  ) {
+    const components = SignatureAlgorithmInfo.getHybridComponents(algorithm);
+    if (classicalVerifier.algorithm !== components.classical) {
+      throw new InvalidDataError(
+        `Hybrid ${algorithm} requires classical ${components.classical}, got ${classicalVerifier.algorithm}.`,
+      );
+    }
+    if (pqcVerifier.algorithm !== components.pqc) {
+      throw new InvalidDataError(
+        `Hybrid ${algorithm} requires PQC ${components.pqc}, got ${pqcVerifier.algorithm}.`,
+      );
+    }
+    this.algorithm = algorithm;
+    this.algorithmOid = SignatureAlgorithmInfo.getOid(algorithm);
+    this.classicalVerifier = classicalVerifier;
+    this.pqcVerifier = pqcVerifier;
+  }
+
+  verify(data: Uint8Array, signature: Uint8Array): boolean {
+    try {
+      if (signature.length < 16) return false;
+      if (!bytesEqual(signature.subarray(0, 8), HYBRID_MAGIC)) return false;
+
+      const dv = new DataView(signature.buffer, signature.byteOffset, signature.byteLength);
+      const classicalLen = dv.getUint32(8, false);
+      const classicalEnd = 12 + classicalLen;
+      if (classicalLen === 0 || classicalEnd + 4 > signature.length) return false;
+
+      const pqcLen = dv.getUint32(classicalEnd, false);
+      const pqcStart = classicalEnd + 4;
+      const pqcEnd = pqcStart + pqcLen;
+      if (pqcLen === 0 || pqcEnd !== signature.length) return false;
+
+      const sigClassical = signature.subarray(12, classicalEnd);
+      const sigPqc = signature.subarray(pqcStart, pqcEnd);
+      const mPrime = buildHybridPreImage(this.algorithmOid, data);
+
+      const classicalOk = this.classicalVerifier.verify(mPrime, sigClassical);
+      const pqcOk = this.pqcVerifier.verify(mPrime, sigPqc);
+      return classicalOk && pqcOk;
+    } catch {
+      return false;
+    }
+  }
+
+  exportPublicKeyDer(): Uint8Array {
+    const composite = derSequence([
+      derOctetString(this.classicalVerifier.exportPublicKeyDer()),
+      derOctetString(this.pqcVerifier.exportPublicKeyDer()),
+    ]);
+    return derSequence([derAlgorithmIdentifier(this.algorithmOid, false), derBitString(composite)]);
+  }
+
+  exportPublicKeyPem(): string {
+    return encodePem("PUBLIC KEY", this.exportPublicKeyDer());
+  }
+
+  static fromSpkiDer(der: Uint8Array, expectedOid?: string): HybridLocalVerifier {
+    const seq = parseDer(der);
+    if (seq.tag !== TAG_SEQUENCE) throw new InvalidDataError("Invalid hybrid SPKI DER.");
+    const fields = seq.children();
+    if (fields.length !== 2 || fields[1].tag !== TAG_BIT_STRING || fields[1].content.length < 1) {
+      throw new InvalidDataError("Invalid hybrid SPKI structure.");
+    }
+    if (fields[1].content[0] !== 0) {
+      throw new InvalidDataError("Unexpected unused bits in hybrid SPKI BIT STRING.");
+    }
+    const detected = detectAlgFromAlgId(fields[0]);
+    if (!SignatureAlgorithmInfo.isHybrid(detected)) {
+      throw new InvalidDataError(`SPKI algorithm ${detected} is not a hybrid algorithm.`);
+    }
+    if (expectedOid) {
+      const exp = SignatureAlgorithmInfo.fromOid(expectedOid);
+      if (!exp) throw new Error(`Unknown signature algorithm OID: ${expectedOid}`);
+      if (detected !== exp) {
+        throw new InvalidDataError(
+          `Hybrid SPKI algorithm ${detected} does not match expected ${exp} (${expectedOid}).`,
+        );
+      }
+    }
+    const { classical, pqc } = SignatureAlgorithmInfo.getHybridComponents(detected);
+    const composite = parseDer(fields[1].content.subarray(1));
+    if (composite.tag !== TAG_SEQUENCE) {
+      throw new InvalidDataError("Invalid CompositePublicKey SEQUENCE.");
+    }
+    const parts = composite.children();
+    if (
+      parts.length !== 2 ||
+      parts[0].tag !== TAG_OCTET_STRING ||
+      parts[1].tag !== TAG_OCTET_STRING
+    ) {
+      throw new InvalidDataError("CompositePublicKey must contain two OCTET STRINGs.");
+    }
+    const classicalVerifier = NobleLocalVerifier.fromSpkiDer(
+      parts[0].content,
+      SignatureAlgorithmInfo.getOid(classical),
+    );
+    const pqcVerifier = NobleLocalVerifier.fromSpkiDer(
+      parts[1].content,
+      SignatureAlgorithmInfo.getOid(pqc),
+    );
+    return new HybridLocalVerifier(detected, classicalVerifier, pqcVerifier);
+  }
+
+  static fromSpkiPem(pem: string, expectedOid?: string): HybridLocalVerifier {
+    const blocks = parsePemBlocks(pem);
+    const pubBlock = blocks.find((b) => b.type === "PUBLIC KEY");
+    if (!pubBlock) throw new InvalidDataError("Missing PUBLIC KEY PEM block.");
+    return HybridLocalVerifier.fromSpkiDer(pubBlock.der, expectedOid);
+  }
+}
+
+/**
+ * Pure-TypeScript hybrid (Classical + Post-Quantum) signer implementing VHRHYB01.
+ * Signs with both classical and PQC component signers over the domain-separated pre-image.
+ */
+export class HybridLocalSigner implements LocalSigner {
+  readonly algorithm: SignatureAlgorithm;
+  readonly algorithmOid: string;
+  readonly certificateDer: Uint8Array | null;
+  private readonly classicalSigner: NobleLocalSigner;
+  private readonly pqcSigner: NobleLocalSigner;
+
+  constructor(params: {
+    algorithm: SignatureAlgorithm;
+    classicalSigner: NobleLocalSigner;
+    pqcSigner: NobleLocalSigner;
+    certificateDer?: Uint8Array | null;
+  }) {
+    const components = SignatureAlgorithmInfo.getHybridComponents(params.algorithm);
+    if (params.classicalSigner.algorithm !== components.classical) {
+      throw new InvalidDataError(
+        `Hybrid ${params.algorithm} requires classical ${components.classical}, got ${params.classicalSigner.algorithm}.`,
+      );
+    }
+    if (params.pqcSigner.algorithm !== components.pqc) {
+      throw new InvalidDataError(
+        `Hybrid ${params.algorithm} requires PQC ${components.pqc}, got ${params.pqcSigner.algorithm}.`,
+      );
+    }
+    this.algorithm = params.algorithm;
+    this.algorithmOid = SignatureAlgorithmInfo.getOid(params.algorithm);
+    this.classicalSigner = params.classicalSigner;
+    this.pqcSigner = params.pqcSigner;
+    this.certificateDer = params.certificateDer ? Uint8Array.from(params.certificateDer) : null;
+  }
+
+  sign(data: Uint8Array): Uint8Array {
+    const mPrime = buildHybridPreImage(this.algorithmOid, data);
+    const sigClassical = this.classicalSigner.sign(mPrime);
+    const sigPqc = this.pqcSigner.sign(mPrime);
+
+    const out = new Uint8Array(8 + 4 + sigClassical.length + 4 + sigPqc.length);
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    let pos = 0;
+    out.set(HYBRID_MAGIC, pos);
+    pos += 8;
+    dv.setUint32(pos, sigClassical.length, false);
+    pos += 4;
+    out.set(sigClassical, pos);
+    pos += sigClassical.length;
+    dv.setUint32(pos, sigPqc.length, false);
+    pos += 4;
+    out.set(sigPqc, pos);
+    return out;
+  }
+
+  signAsync(data: Uint8Array, signal?: AbortSignal): Promise<Uint8Array> {
+    if (signal?.aborted) {
+      const err =
+        signal.reason instanceof Error
+          ? signal.reason
+          : new Error(typeof signal.reason === "string" ? signal.reason : "Operation aborted.");
+      return Promise.reject(err);
+    }
+    return Promise.resolve(this.sign(data));
+  }
+
+  toVerifier(): HybridLocalVerifier {
+    return new HybridLocalVerifier(
+      this.algorithm,
+      this.classicalSigner.toVerifier(),
+      this.pqcSigner.toVerifier(),
+    );
+  }
+
+  /** Zeroizes both classical and post-quantum secret key buffers. */
+  close(): void {
+    this.classicalSigner.close();
+    this.pqcSigner.close();
+  }
+
+  exportPrivateKeyDer(): Uint8Array {
+    const composite = derSequence([
+      derOctetString(this.classicalSigner.exportPrivateKeyDer()),
+      derOctetString(this.pqcSigner.exportPrivateKeyDer()),
+    ]);
+    return derSequence([
+      derInteger(0),
+      derAlgorithmIdentifier(this.algorithmOid, false),
+      derOctetString(composite),
+    ]);
+  }
+
+  exportPrivateKeyPem(): string {
+    return encodePem("PRIVATE KEY", this.exportPrivateKeyDer());
+  }
+
+  exportPublicKeyDer(): Uint8Array {
+    return this.toVerifier().exportPublicKeyDer();
+  }
+
+  exportPublicKeyPem(): string {
+    return this.toVerifier().exportPublicKeyPem();
+  }
+
+  static generate(algorithm: SignatureAlgorithm): HybridLocalSigner {
+    const { classical, pqc } = SignatureAlgorithmInfo.getHybridComponents(algorithm);
+    const classicalSigner = NobleLocalSigner.generate(classical);
+    const pqcSigner = NobleLocalSigner.generate(pqc);
+    return new HybridLocalSigner({ algorithm, classicalSigner, pqcSigner });
+  }
+
+  static fromPkcs8Der(
+    der: Uint8Array,
+    options: { expectedAlgorithm?: SignatureAlgorithm | null; certificateDer?: Uint8Array | null } = {},
+  ): HybridLocalSigner {
+    const seq = parseDer(der);
+    if (seq.tag !== TAG_SEQUENCE) throw new InvalidDataError("Invalid hybrid PKCS#8 DER.");
+    const fields = seq.children();
+    if (fields.length < 3 || fields[2].tag !== TAG_OCTET_STRING) {
+      throw new InvalidDataError("Invalid hybrid PKCS#8 structure.");
+    }
+    const detected = detectAlgFromAlgId(fields[1]);
+    if (!SignatureAlgorithmInfo.isHybrid(detected)) {
+      throw new InvalidDataError(`PKCS#8 algorithm ${detected} is not a hybrid algorithm.`);
+    }
+    if (options.expectedAlgorithm && detected !== options.expectedAlgorithm) {
+      throw new Error(
+        `PEM key algorithm ${detected} does not match expected ${options.expectedAlgorithm}.`,
+      );
+    }
+    const { classical, pqc } = SignatureAlgorithmInfo.getHybridComponents(detected);
+    const composite = parseDer(fields[2].content);
+    if (composite.tag !== TAG_SEQUENCE) {
+      throw new InvalidDataError("Invalid CompositePrivateKey SEQUENCE.");
+    }
+    const parts = composite.children();
+    if (
+      parts.length !== 2 ||
+      parts[0].tag !== TAG_OCTET_STRING ||
+      parts[1].tag !== TAG_OCTET_STRING
+    ) {
+      throw new InvalidDataError("CompositePrivateKey must contain two OCTET STRINGs.");
+    }
+    const classicalSigner = NobleLocalSigner.fromPkcs8Der(parts[0].content, {
+      expectedAlgorithm: classical,
+    });
+    const pqcSigner = NobleLocalSigner.fromPkcs8Der(parts[1].content, {
+      expectedAlgorithm: pqc,
+    });
+    return new HybridLocalSigner({
+      algorithm: detected,
+      classicalSigner,
+      pqcSigner,
+      certificateDer: options.certificateDer ?? null,
+    });
   }
 
   static fromPkcs8Pem(
     pem: string,
     options: { expectedAlgorithm?: SignatureAlgorithm | null; certificateDer?: Uint8Array | null } = {},
-  ): NobleLocalSigner {
+  ): HybridLocalSigner {
+    const blocks = parsePemBlocks(pem);
+    const privBlock = blocks.find((b) => b.type === "PRIVATE KEY");
+    if (!privBlock) throw new InvalidDataError("Missing PRIVATE KEY PEM block.");
+    return HybridLocalSigner.fromPkcs8Der(privBlock.der, options);
+  }
+}
+
+export type SoftwareLocalSigner = NobleLocalSigner | HybridLocalSigner;
+export type SoftwareLocalVerifier = NobleLocalVerifier | HybridLocalVerifier;
+
+function isHybridPkcs8Der(der: Uint8Array): boolean {
+  const seq = parseDer(der);
+  if (seq.tag !== TAG_SEQUENCE) return false;
+  const fields = seq.children();
+  if (fields.length < 3) return false;
+  return SignatureAlgorithmInfo.isHybrid(detectAlgFromAlgId(fields[1]));
+}
+
+function isHybridSpkiDer(der: Uint8Array): boolean {
+  const seq = parseDer(der);
+  if (seq.tag !== TAG_SEQUENCE) return false;
+  const fields = seq.children();
+  if (fields.length !== 2) return false;
+  return SignatureAlgorithmInfo.isHybrid(detectAlgFromAlgId(fields[0]));
+}
+
+export class BrowserLocalSignerFactory {
+  static generate(algorithm: SignatureAlgorithm): SoftwareLocalSigner {
+    if (SignatureAlgorithmInfo.isHybrid(algorithm)) {
+      return HybridLocalSigner.generate(algorithm);
+    }
+    return NobleLocalSigner.generate(algorithm);
+  }
+
+  static fromPkcs8Der(
+    der: Uint8Array,
+    options: { expectedAlgorithm?: SignatureAlgorithm | null; certificateDer?: Uint8Array | null } = {},
+  ): SoftwareLocalSigner {
+    if (isHybridPkcs8Der(der)) {
+      return HybridLocalSigner.fromPkcs8Der(der, options);
+    }
+    return NobleLocalSigner.fromPkcs8Der(der, options);
+  }
+
+  static fromPkcs8Pem(
+    pem: string,
+    options: { expectedAlgorithm?: SignatureAlgorithm | null; certificateDer?: Uint8Array | null } = {},
+  ): SoftwareLocalSigner {
+    const blocks = parsePemBlocks(pem);
+    const privBlock = blocks.find((b) => b.type === "PRIVATE KEY");
+    if (privBlock && isHybridPkcs8Der(privBlock.der)) {
+      return HybridLocalSigner.fromPkcs8Der(privBlock.der, options);
+    }
     return NobleLocalSigner.fromPkcs8Pem(pem, options);
   }
 
   static exportPrivateKeyPem(signer: LocalSigner): string {
-    if (signer instanceof NobleLocalSigner) return signer.exportPrivateKeyPem();
+    if (signer instanceof NobleLocalSigner || signer instanceof HybridLocalSigner) {
+      return signer.exportPrivateKeyPem();
+    }
     throw new Error("Signer does not support PEM export.");
   }
 
   static exportPublicKeyPem(signer: LocalSigner): string {
-    if (signer instanceof NobleLocalSigner) return signer.exportPublicKeyPem();
+    if (signer instanceof NobleLocalSigner || signer instanceof HybridLocalSigner) {
+      return signer.exportPublicKeyPem();
+    }
     throw new Error("Signer does not support PEM export.");
   }
 }
 
 export class BrowserLocalVerifierFactory {
-  static fromSpkiPem(pem: string, expectedOid?: string): NobleLocalVerifier {
-    return NobleLocalVerifier.fromSpkiPem(pem, expectedOid);
+  static fromSpkiDer(der: Uint8Array, expectedOid?: string): SoftwareLocalVerifier {
+    if (isHybridSpkiDer(der)) {
+      return HybridLocalVerifier.fromSpkiDer(der, expectedOid);
+    }
+    return NobleLocalVerifier.fromSpkiDer(der, expectedOid);
+  }
+
+  static fromSpkiPem(pem: string, expectedOid?: string): SoftwareLocalVerifier {
+    const blocks = parsePemBlocks(pem);
+    const pubBlock = blocks.find((b) => b.type === "PUBLIC KEY");
+    if (!pubBlock) throw new InvalidDataError("Missing PUBLIC KEY PEM block.");
+    return BrowserLocalVerifierFactory.fromSpkiDer(pubBlock.der, expectedOid);
   }
 }

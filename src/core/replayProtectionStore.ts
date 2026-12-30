@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { writeExact } from "../node/fileMmrStore.js";
 
 export interface Logger {
@@ -23,7 +24,8 @@ interface ReplayEntry {
  *   [producerIdLen:2 BE][producerId UTF-8][producerSeq:8 BE][leafIndex:8 BE]
  */
 export class ReplayProtectionStore {
-  private readonly fd: number;
+  private readonly filePath: string;
+  private fd: number;
   readonly maxEntries: number;
   private readonly logger?: Logger;
   private readonly map = new Map<string, ReplayEntry>();
@@ -38,7 +40,7 @@ export class ReplayProtectionStore {
     }
     const fd = fs.openSync(filePath, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o666);
     try {
-      return new ReplayProtectionStore(fd, maxEntries, logger);
+      return new ReplayProtectionStore(filePath, fd, maxEntries, logger);
     } catch (err) {
       try {
         fs.closeSync(fd);
@@ -49,7 +51,8 @@ export class ReplayProtectionStore {
     }
   }
 
-  private constructor(fd: number, maxEntries: number, logger?: Logger) {
+  private constructor(filePath: string, fd: number, maxEntries: number, logger?: Logger) {
+    this.filePath = filePath;
     this.fd = fd;
     this.maxEntries = maxEntries;
     this.logger = logger;
@@ -66,21 +69,36 @@ export class ReplayProtectionStore {
     return this.map.get(key)?.leafIndex;
   }
 
-  add(producerId: string, producerSeq: bigint, leafIndex: bigint): void {
+  /** Appends a replay record without calling `fsyncSync`. Call {@link flush} to make durable. */
+  addNoFlush(producerId: string, producerSeq: bigint, leafIndex: bigint): boolean {
     const idBytes = Buffer.from(producerId, "utf8");
-    if (idBytes.length > MAX_PRODUCER_ID_LEN) {
-      throw new Error(`producerId too long (${idBytes.length} > ${MAX_PRODUCER_ID_LEN}).`);
+    if (idBytes.length === 0 || idBytes.length > MAX_PRODUCER_ID_LEN) {
+      throw new Error(
+        `producerId length must be in 1..=${MAX_PRODUCER_ID_LEN}, got ${idBytes.length}.`,
+      );
     }
 
     const key = makeKey(producerId, producerSeq);
-    if (this.map.has(key)) return;
+    if (this.map.has(key)) return false;
 
     const record = encodeRecord(idBytes, producerSeq, leafIndex);
     writeExact(this.fd, record, this.fileLen);
     this.fileLen += record.length;
-    fs.fsyncSync(this.fd);
 
     this.insertInMemory(key, { producerId, producerSeq, leafIndex });
+    return true;
+  }
+
+  flush(): void {
+    if (!this.closed) {
+      fs.fsyncSync(this.fd);
+    }
+  }
+
+  add(producerId: string, producerSeq: bigint, leafIndex: bigint): void {
+    if (this.addNoFlush(producerId, producerSeq, leafIndex)) {
+      this.flush();
+    }
   }
 
   pruneLeafIndicesAtOrAbove(validLeafCount: bigint): number {
@@ -167,17 +185,70 @@ export class ReplayProtectionStore {
     }
   }
 
+  /**
+   * Atomically rewrites `producers.idx` via a temp file (`producers.idx.tmp`) + `fsyncSync` + `renameSync`
+   * so a crash mid-compaction never loses the existing file.
+   */
   private rewriteFile(entries: ReplayEntry[]): void {
-    fs.ftruncateSync(this.fd, 0);
+    const tmpPath = `${this.filePath}.tmp`;
+    const tmpFd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC,
+      0o666,
+    );
     let pos = 0;
-    for (const e of entries) {
-      const idBytes = Buffer.from(e.producerId, "utf8");
-      const rec = encodeRecord(idBytes, e.producerSeq, e.leafIndex);
-      writeExact(this.fd, rec, pos);
-      pos += rec.length;
+    try {
+      for (const e of entries) {
+        const idBytes = Buffer.from(e.producerId, "utf8");
+        const rec = encodeRecord(idBytes, e.producerSeq, e.leafIndex);
+        writeExact(tmpFd, rec, pos);
+        pos += rec.length;
+      }
+      fs.fsyncSync(tmpFd);
+    } catch (err) {
+      try {
+        fs.closeSync(tmpFd);
+      } catch {
+        // ignore
+      }
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+      throw err;
     }
+    fs.closeSync(tmpFd);
+
+    // Close the existing descriptor before rename (required on Windows) and reopen atomically
+    fs.closeSync(this.fd);
+    try {
+      fs.renameSync(tmpPath, this.filePath);
+    } catch (err) {
+      this.fd = fs.openSync(this.filePath, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o666);
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    this.fd = fs.openSync(this.filePath, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o666);
     this.fileLen = pos;
-    fs.fsyncSync(this.fd);
+
+    if (process.platform !== "win32") {
+      try {
+        const dirFd = fs.openSync(path.dirname(this.filePath), fs.constants.O_RDONLY);
+        try {
+          fs.fsyncSync(dirFd);
+        } finally {
+          fs.closeSync(dirFd);
+        }
+      } catch {
+        // best-effort directory fsync
+      }
+    }
   }
 
   private replay(): void {
@@ -194,13 +265,13 @@ export class ReplayProtectionStore {
       }
       pos += 2;
       const idLen = lenBuf.readUInt16BE(0);
-      if (idLen > MAX_PRODUCER_ID_LEN) {
+      if (idLen === 0 || idLen > MAX_PRODUCER_ID_LEN) {
         this.truncateTail(recordStart);
         return;
       }
 
       const idBuf = Buffer.allocUnsafe(idLen);
-      if (idLen > 0 && !readExactOrFalse(this.fd, idBuf, pos)) {
+      if (!readExactOrFalse(this.fd, idBuf, pos)) {
         this.truncateTail(recordStart);
         return;
       }

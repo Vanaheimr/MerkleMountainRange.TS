@@ -6,6 +6,7 @@ import {
   hashData,
   InvalidDataError,
   NobleLocalSigner,
+  NotSupportedError,
   oidForHashAlg,
   type ParsedX509Certificate,
   parseX509Certificate,
@@ -17,6 +18,7 @@ import {
   asciiEncode,
   derAlgorithmIdentifier,
   derBitString,
+  derBoolean,
   derContextTag,
   derInteger,
   derOctetString,
@@ -55,6 +57,13 @@ function createSelfSignedEcCert(
   const name = derSequence([rdn]);
   const sigAlg = derAlgorithmIdentifier("1.2.840.10045.4.3.2", false);
   const validity = derSequence([encodeGenTime(notBefore), encodeGenTime(notAfter)]);
+  const exts = derSequence([
+    derSequence([
+      derOid("2.5.29.37"),
+      derBoolean(true),
+      derOctetString(derSequence([derOid("1.3.6.1.5.5.7.3.8")])),
+    ]),
+  ]);
   const tbs = derSequence([
     derContextTag(0, true, derInteger(2)),
     derInteger(serial),
@@ -63,6 +72,7 @@ function createSelfSignedEcCert(
     validity,
     name,
     spki,
+    derContextTag(3, true, exts),
   ]);
   const sig = signer.sign(tbs);
   const bitString = derBitString(sig);
@@ -379,5 +389,54 @@ describe("EvidenceRecord (RFC 4998) & RFC 3161", () => {
       trustAnchors: [otherTsa.cert],
     });
     expect(wrongAnchor.valid).toBe(false);
+  });
+
+  it("supports 1-element PartialHashtree[0] pass-through (RFC 4998 §4.2) and fails closed on checkRevocation", () => {
+    const now = Date.now();
+    const day = 86_400_000;
+    const tsa = new MockTsa("Single Leaf TSA", new Date(now - 5 * day), new Date(now + 30 * day));
+    const data = utf8Encode("single-element-partial-hashtree");
+    const hData = hashData(data, "SHA256");
+    const tst = tsa.issueTokenForHash(hData, "SHA256", new Date(now - 60_000));
+
+    const er = new EvidenceRecord(
+      [
+        {
+          archiveTimeStamps: [
+            {
+              timeStampToken: tst,
+              digestAlgorithmOid: oidForHashAlg("SHA256"),
+              reducedHashtree: [[hData]], // 1-element PartialHashtree[0] MUST pass through without re-hashing
+            },
+          ],
+        },
+      ],
+      [oidForHashAlg("SHA256")],
+    );
+    expect(er.verify(data, { trustAnchors: [tsa.cert] }).valid).toBe(true);
+    expect(() => er.verify(data, { checkRevocation: true })).toThrow(NotSupportedError);
+  });
+
+  it("rejects inconsistent digest algorithms within the same ArchiveTimeStampChain", () => {
+    expect(
+      () =>
+        new EvidenceRecord(
+          [
+            {
+              archiveTimeStamps: [
+                {
+                  timeStampToken: new Uint8Array([0x04, 0x02, 1, 2]),
+                  digestAlgorithmOid: oidForHashAlg("SHA256"),
+                },
+                {
+                  timeStampToken: new Uint8Array([0x04, 0x02, 3, 4]),
+                  digestAlgorithmOid: oidForHashAlg("SHA512"),
+                },
+              ],
+            },
+          ],
+          [oidForHashAlg("SHA256")],
+        ),
+    ).toThrow(InvalidDataError);
   });
 });

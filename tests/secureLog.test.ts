@@ -80,7 +80,7 @@ describe("SecureLog", () => {
     log.close();
   });
 
-  it("throws InvalidDataError and returns false from verifyEntry on corrupted frame length", () => {
+  it("throws InvalidDataError and returns false from verifyEntry on corrupted frame length (read-only)", () => {
     {
       const log = SecureLog.open(dir);
       log.append("hello world");
@@ -91,7 +91,7 @@ describe("SecureLog", () => {
     raw.set([0x7f, 0xff, 0xff, 0xff], 16 + 8);
     fs.writeFileSync(logPath, raw);
 
-    const log = SecureLog.open(dir);
+    const log = SecureLog.openReadOnly(dir);
     expect(() => log.read(0n)).toThrow(InvalidDataError);
     expect(log.verifyEntry(0n)).toBe(false);
     log.close();
@@ -167,6 +167,64 @@ describe("SecureLog", () => {
     expect(retry.leafIndex).toBe(3n);
     expect(recovered.entryCount).toBe(4n);
     expect(recovered.verifyEntry(3n)).toBe(true);
+    recovered.close();
+  });
+
+  it("openReadOnly throws on missing directory without creating it and rejects writes", () => {
+    const missingDir = path.join(dir, "nonexistent-sub");
+    expect(() => SecureLog.openReadOnly(missingDir)).toThrow();
+    expect(fs.existsSync(missingDir)).toBe(false);
+
+    const missingFile = path.join(dir, "nonexistent-mmr.dat");
+    expect(() => FileMmrStore.openReadOnly(missingFile, 32)).toThrow();
+    expect(fs.existsSync(missingFile)).toBe(false);
+
+    const rw = SecureLog.open(dir);
+    rw.append("entry-0");
+    rw.close();
+
+    const ro = SecureLog.openReadOnly(dir);
+    expect(ro.readOnly).toBe(true);
+    expect(ro.entryCount).toBe(1n);
+    expect(ro.verifyEntry(0n)).toBe(true);
+    expect(() => ro.append("should-fail")).toThrow(/read-only/i);
+    ro.close();
+  });
+
+  it("recovers when log.dat is truncated mid-payload of the last entry", () => {
+    let rootAt3: Uint8Array;
+    let logLenAt3: number;
+    {
+      const log = SecureLog.open(dir);
+      for (let i = 0; i < 3; i++) {
+        log.append(`complete-${i}`, { producerId: "cp-trunc", producerSequence: BigInt(i) });
+      }
+      rootAt3 = log.computeRoot();
+      logLenAt3 = log.logFileLength;
+      log.append("this-payload-will-be-truncated-mid-way", {
+        producerId: "cp-trunc",
+        producerSequence: 3n,
+      });
+      log.close();
+    }
+
+    // Keep the 12-byte header of entry 3 intact, but cut off half its payload!
+    const logDatPath = path.join(dir, "log.dat");
+    fs.truncateSync(logDatPath, logLenAt3 + 12 + 5);
+
+    const recovered = SecureLog.open(dir);
+    expect(recovered.entryCount).toBe(3n);
+    expect(recovered.computeRoot()).toEqual(rootAt3);
+    expect(recovered.verifyInternalConsistency()).toBe(true);
+    for (let i = 0n; i < 3n; i++) expect(recovered.verifyEntry(i)).toBe(true);
+
+    // Replay protection entry for rolled-back leaf 3 was pruned so producerSequence 3n can be re-appended
+    const retry = recovered.append("redelivered-3", {
+      producerId: "cp-trunc",
+      producerSequence: 3n,
+    });
+    expect(retry.leafIndex).toBe(3n);
+    expect(recovered.entryCount).toBe(4n);
     recovered.close();
   });
 });
@@ -260,7 +318,16 @@ describe("ReplayProtectionStore", () => {
     const beforeLen = fs.statSync(idxPath).size;
     store.compact();
     expect(fs.statSync(idxPath).size).toBeLessThan(beforeLen);
+    expect(fs.existsSync(`${idxPath}.tmp`)).toBe(false);
     store.close();
+
+    // Reopen after atomic compaction and verify active entries survived intact
+    const reopened = ReplayProtectionStore.open(idxPath, 3);
+    expect(reopened.count).toBe(3);
+    expect(reopened.tryGet("cp1", 7n)).toBe(7n);
+    expect(reopened.tryGet("cp1", 8n)).toBe(8n);
+    expect(reopened.tryGet("cp1", 9n)).toBe(9n);
+    reopened.close();
   });
 });
 

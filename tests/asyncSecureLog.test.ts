@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -116,5 +117,36 @@ describe("AsyncSecureLog", () => {
     expect(indices[0]).toBe(0n);
     expect(indices[24]).toBe(24n);
     await alog.close();
+  });
+
+  it("skips post-enqueue aborted items so they are NOT written and cleans up abort listeners", async () => {
+    const alog = AsyncSecureLog.open(dir, { channelCapacity: 16, maxBatchSize: 16 });
+    const sharedAc = new AbortController();
+    const cancelAc = new AbortController();
+
+    const p1 = alog.enqueue(Buffer.from("keep-1"), undefined, sharedAc.signal);
+    const pAbort = alog.enqueue(Buffer.from("drop-2"), undefined, cancelAc.signal);
+    const p3 = alog.enqueue(Buffer.from("keep-3"), undefined, sharedAc.signal);
+
+    // Abort pAbort AFTER enqueue() returned while it is still queued
+    cancelAc.abort(new Error("post-enqueue-abort"));
+    await expect(pAbort).rejects.toThrow("post-enqueue-abort");
+
+    await alog.flush(sharedAc.signal);
+    const [r1, r3] = await Promise.all([p1, p3]);
+    expect(r1.leafIndex).toBe(0n);
+    expect(r3.leafIndex).toBe(1n);
+    expect(alog.entryCount).toBe(2n);
+
+    // Verify abort event listeners were cleaned up (no leak!)
+    expect(getEventListeners(sharedAc.signal, "abort").length).toBe(0);
+    expect(getEventListeners(cancelAc.signal, "abort").length).toBe(0);
+    await alog.close();
+
+    const slog = SecureLog.openReadOnly(dir);
+    expect(slog.entryCount).toBe(2n);
+    expect(Buffer.from(slog.read(0n).payload).toString("utf8")).toBe("keep-1");
+    expect(Buffer.from(slog.read(1n).payload).toString("utf8")).toBe("keep-3");
+    slog.close();
   });
 });

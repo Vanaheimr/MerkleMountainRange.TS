@@ -2,6 +2,7 @@ const BOOLEAN_FLAGS = new Set([
   "--json",
   "--quiet",
   "--verbose",
+  "--recover",
   "--check-revocation",
   "--standard-attrs",
   "--help",

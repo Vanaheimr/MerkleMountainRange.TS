@@ -24,6 +24,16 @@ export enum SignatureAlgorithm {
   SlhDsaSha2_192f = "SlhDsaSha2_192f",
   SlhDsaSha2_256s = "SlhDsaSha2_256s",
   SlhDsaSha2_256f = "SlhDsaSha2_256f",
+
+  // Hybrid (Classical + Post-Quantum), VHRHYB01
+  HybridEd25519MlDsa44 = "HybridEd25519MlDsa44",
+  HybridEcdsaP256MlDsa44 = "HybridEcdsaP256MlDsa44",
+  HybridEd25519MlDsa65 = "HybridEd25519MlDsa65",
+  HybridEcdsaP384MlDsa65 = "HybridEcdsaP384MlDsa65",
+  HybridEd448MlDsa87 = "HybridEd448MlDsa87",
+  HybridEcdsaP521MlDsa87 = "HybridEcdsaP521MlDsa87",
+  HybridEd25519SlhDsaSha2_128f = "HybridEd25519SlhDsaSha2_128f",
+  HybridEcdsaP256SlhDsaSha2_128f = "HybridEcdsaP256SlhDsaSha2_128f",
 }
 
 export enum PqcBackend {
@@ -147,6 +157,16 @@ export class SignatureAlgorithmInfo {
   static readonly OID_SLH_DSA_SHA2_256S = "2.16.840.1.101.3.4.3.24";
   static readonly OID_SLH_DSA_SHA2_256F = "2.16.840.1.101.3.4.3.25";
 
+  // Hybrid (Classical + Post-Quantum) — Vanaheimr VHRHYB01
+  static readonly OID_HYBRID_ED25519_ML_DSA_44 = "1.3.6.1.4.1.62850.1.1";
+  static readonly OID_HYBRID_ECDSA_P256_ML_DSA_44 = "1.3.6.1.4.1.62850.1.2";
+  static readonly OID_HYBRID_ED25519_ML_DSA_65 = "1.3.6.1.4.1.62850.1.3";
+  static readonly OID_HYBRID_ECDSA_P384_ML_DSA_65 = "1.3.6.1.4.1.62850.1.4";
+  static readonly OID_HYBRID_ED448_ML_DSA_87 = "1.3.6.1.4.1.62850.1.5";
+  static readonly OID_HYBRID_ECDSA_P521_ML_DSA_87 = "1.3.6.1.4.1.62850.1.6";
+  static readonly OID_HYBRID_ED25519_SLH_DSA_SHA2_128F = "1.3.6.1.4.1.62850.1.7";
+  static readonly OID_HYBRID_ECDSA_P256_SLH_DSA_SHA2_128F = "1.3.6.1.4.1.62850.1.8";
+
   static getOid(alg: SignatureAlgorithm): string {
     switch (alg) {
       case SignatureAlgorithm.EcdsaP256Sha256:
@@ -177,6 +197,22 @@ export class SignatureAlgorithmInfo {
         return this.OID_SLH_DSA_SHA2_256S;
       case SignatureAlgorithm.SlhDsaSha2_256f:
         return this.OID_SLH_DSA_SHA2_256F;
+      case SignatureAlgorithm.HybridEd25519MlDsa44:
+        return this.OID_HYBRID_ED25519_ML_DSA_44;
+      case SignatureAlgorithm.HybridEcdsaP256MlDsa44:
+        return this.OID_HYBRID_ECDSA_P256_ML_DSA_44;
+      case SignatureAlgorithm.HybridEd25519MlDsa65:
+        return this.OID_HYBRID_ED25519_ML_DSA_65;
+      case SignatureAlgorithm.HybridEcdsaP384MlDsa65:
+        return this.OID_HYBRID_ECDSA_P384_ML_DSA_65;
+      case SignatureAlgorithm.HybridEd448MlDsa87:
+        return this.OID_HYBRID_ED448_ML_DSA_87;
+      case SignatureAlgorithm.HybridEcdsaP521MlDsa87:
+        return this.OID_HYBRID_ECDSA_P521_ML_DSA_87;
+      case SignatureAlgorithm.HybridEd25519SlhDsaSha2_128f:
+        return this.OID_HYBRID_ED25519_SLH_DSA_SHA2_128F;
+      case SignatureAlgorithm.HybridEcdsaP256SlhDsaSha2_128f:
+        return this.OID_HYBRID_ECDSA_P256_SLH_DSA_SHA2_128F;
     }
   }
 
@@ -210,6 +246,22 @@ export class SignatureAlgorithmInfo {
         return SignatureAlgorithm.SlhDsaSha2_256s;
       case this.OID_SLH_DSA_SHA2_256F:
         return SignatureAlgorithm.SlhDsaSha2_256f;
+      case this.OID_HYBRID_ED25519_ML_DSA_44:
+        return SignatureAlgorithm.HybridEd25519MlDsa44;
+      case this.OID_HYBRID_ECDSA_P256_ML_DSA_44:
+        return SignatureAlgorithm.HybridEcdsaP256MlDsa44;
+      case this.OID_HYBRID_ED25519_ML_DSA_65:
+        return SignatureAlgorithm.HybridEd25519MlDsa65;
+      case this.OID_HYBRID_ECDSA_P384_ML_DSA_65:
+        return SignatureAlgorithm.HybridEcdsaP384MlDsa65;
+      case this.OID_HYBRID_ED448_ML_DSA_87:
+        return SignatureAlgorithm.HybridEd448MlDsa87;
+      case this.OID_HYBRID_ECDSA_P521_ML_DSA_87:
+        return SignatureAlgorithm.HybridEcdsaP521MlDsa87;
+      case this.OID_HYBRID_ED25519_SLH_DSA_SHA2_128F:
+        return SignatureAlgorithm.HybridEd25519SlhDsaSha2_128f;
+      case this.OID_HYBRID_ECDSA_P256_SLH_DSA_SHA2_128F:
+        return SignatureAlgorithm.HybridEcdsaP256SlhDsaSha2_128f;
       default:
         return undefined;
     }
@@ -244,6 +296,51 @@ export class SignatureAlgorithmInfo {
 
   static isPqc(alg: SignatureAlgorithm): boolean {
     return this.isMlDsa(alg) || this.isSlhDsa(alg);
+  }
+
+  static isHybrid(alg: SignatureAlgorithm): boolean {
+    switch (alg) {
+      case SignatureAlgorithm.HybridEd25519MlDsa44:
+      case SignatureAlgorithm.HybridEcdsaP256MlDsa44:
+      case SignatureAlgorithm.HybridEd25519MlDsa65:
+      case SignatureAlgorithm.HybridEcdsaP384MlDsa65:
+      case SignatureAlgorithm.HybridEd448MlDsa87:
+      case SignatureAlgorithm.HybridEcdsaP521MlDsa87:
+      case SignatureAlgorithm.HybridEd25519SlhDsaSha2_128f:
+      case SignatureAlgorithm.HybridEcdsaP256SlhDsaSha2_128f:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  static getHybridComponents(alg: SignatureAlgorithm): {
+    classical: SignatureAlgorithm;
+    pqc: SignatureAlgorithm;
+  } {
+    switch (alg) {
+      case SignatureAlgorithm.HybridEd25519MlDsa44:
+        return { classical: SignatureAlgorithm.Ed25519, pqc: SignatureAlgorithm.MlDsa44 };
+      case SignatureAlgorithm.HybridEcdsaP256MlDsa44:
+        return { classical: SignatureAlgorithm.EcdsaP256Sha256, pqc: SignatureAlgorithm.MlDsa44 };
+      case SignatureAlgorithm.HybridEd25519MlDsa65:
+        return { classical: SignatureAlgorithm.Ed25519, pqc: SignatureAlgorithm.MlDsa65 };
+      case SignatureAlgorithm.HybridEcdsaP384MlDsa65:
+        return { classical: SignatureAlgorithm.EcdsaP384Sha384, pqc: SignatureAlgorithm.MlDsa65 };
+      case SignatureAlgorithm.HybridEd448MlDsa87:
+        return { classical: SignatureAlgorithm.Ed448, pqc: SignatureAlgorithm.MlDsa87 };
+      case SignatureAlgorithm.HybridEcdsaP521MlDsa87:
+        return { classical: SignatureAlgorithm.EcdsaP521Sha512, pqc: SignatureAlgorithm.MlDsa87 };
+      case SignatureAlgorithm.HybridEd25519SlhDsaSha2_128f:
+        return { classical: SignatureAlgorithm.Ed25519, pqc: SignatureAlgorithm.SlhDsaSha2_128f };
+      case SignatureAlgorithm.HybridEcdsaP256SlhDsaSha2_128f:
+        return {
+          classical: SignatureAlgorithm.EcdsaP256Sha256,
+          pqc: SignatureAlgorithm.SlhDsaSha2_128f,
+        };
+      default:
+        throw new Error(`${alg} is not a hybrid signature algorithm.`);
+    }
   }
 
   static parsePqcBackend(name: string): PqcBackend {
@@ -310,8 +407,35 @@ export class SignatureAlgorithmInfo {
       case "slh-dsa-sha2-256f":
       case "sphincs-sha2-256f":
         return SignatureAlgorithm.SlhDsaSha2_256f;
+      case "hybrid-ed25519-ml-dsa-44":
+        return SignatureAlgorithm.HybridEd25519MlDsa44;
+      case "hybrid-ecdsa-p256-ml-dsa-44":
+        return SignatureAlgorithm.HybridEcdsaP256MlDsa44;
+      case "hybrid-ed25519-ml-dsa-65":
+        return SignatureAlgorithm.HybridEd25519MlDsa65;
+      case "hybrid-ecdsa-p384-ml-dsa-65":
+        return SignatureAlgorithm.HybridEcdsaP384MlDsa65;
+      case "hybrid-ed448-ml-dsa-87":
+        return SignatureAlgorithm.HybridEd448MlDsa87;
+      case "hybrid-ecdsa-p521-ml-dsa-87":
+        return SignatureAlgorithm.HybridEcdsaP521MlDsa87;
+      case "hybrid-ed25519-slh-dsa-sha2-128f":
+        return SignatureAlgorithm.HybridEd25519SlhDsaSha2_128f;
+      case "hybrid-ecdsa-p256-slh-dsa-sha2-128f":
+        return SignatureAlgorithm.HybridEcdsaP256SlhDsaSha2_128f;
       default:
         throw new Error(`Unknown signature algorithm: ${name}`);
     }
   }
+}
+
+export function isHybrid(alg: SignatureAlgorithm): boolean {
+  return SignatureAlgorithmInfo.isHybrid(alg);
+}
+
+export function getHybridComponents(alg: SignatureAlgorithm): {
+  classical: SignatureAlgorithm;
+  pqc: SignatureAlgorithm;
+} {
+  return SignatureAlgorithmInfo.getHybridComponents(alg);
 }

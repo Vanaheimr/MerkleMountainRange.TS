@@ -82,7 +82,12 @@ export function base64Encode(bytes: Uint8Array): string {
 
 export function base64Decode(b64: string): Uint8Array {
   const clean = b64.replace(/\s+/g, "");
-  const bin = atob(clean);
+  let bin: string;
+  try {
+    bin = atob(clean);
+  } catch (err) {
+    throw new InvalidDataError(`Invalid base64 encoding: ${(err as Error).message}`);
+  }
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
@@ -94,11 +99,17 @@ export function randomBytes(len: number): Uint8Array {
   return out;
 }
 
+export const MAX_ASN1_DEPTH = 64;
+
 export function parseDerAt(
   bytes: Uint8Array,
   offset = 0,
+  depth = 0,
 ): { node: DerNode; nextOffset: number } {
-  if (offset >= bytes.length) {
+  if (depth > MAX_ASN1_DEPTH) {
+    throw new InvalidDataError(`ASN.1 DER nesting depth exceeds maximum (${MAX_ASN1_DEPTH}).`);
+  }
+  if (offset < 0 || offset >= bytes.length) {
     throw new InvalidDataError("ASN.1 DER truncated at tag.");
   }
 
@@ -116,6 +127,9 @@ export function parseDerAt(
         throw new InvalidDataError("ASN.1 DER truncated in high tag.");
       }
       const b = bytes[offset++];
+      if (count === 0 && (b & 0x7f) === 0) {
+        throw new InvalidDataError("ASN.1 DER non-minimal high tag number.");
+      }
       tagNumber = (tagNumber << 7) | (b & 0x7f);
       if (++count > 4) throw new InvalidDataError("ASN.1 DER tag number too large.");
       if ((b & 0x80) === 0) break;
@@ -150,6 +164,7 @@ export function parseDerAt(
   const content = bytes.subarray(offset, offset + length);
   const nextOffset = offset + length;
   const raw = bytes.subarray(start, nextOffset);
+  const nextDepth = depth + 1;
 
   const node: DerNode = {
     tag: firstTag,
@@ -159,15 +174,15 @@ export function parseDerAt(
     raw,
     content,
     children() {
-      return parseDerChildren(content);
+      return parseDerChildren(content, nextDepth);
     },
   };
 
   return { node, nextOffset };
 }
 
-export function parseDer(bytes: Uint8Array): DerNode {
-  const { node, nextOffset } = parseDerAt(bytes, 0);
+export function parseDer(bytes: Uint8Array, depth = 0): DerNode {
+  const { node, nextOffset } = parseDerAt(bytes, 0, depth);
   if (nextOffset !== bytes.length) {
     throw new InvalidDataError(
       `ASN.1 DER unexpected trailing bytes (${bytes.length - nextOffset} bytes).`,
@@ -176,11 +191,14 @@ export function parseDer(bytes: Uint8Array): DerNode {
   return node;
 }
 
-export function parseDerChildren(bytes: Uint8Array): DerNode[] {
+export function parseDerChildren(bytes: Uint8Array, depth = 0): DerNode[] {
+  if (depth > MAX_ASN1_DEPTH) {
+    throw new InvalidDataError(`ASN.1 DER nesting depth exceeds maximum (${MAX_ASN1_DEPTH}).`);
+  }
   const nodes: DerNode[] = [];
   let offset = 0;
   while (offset < bytes.length) {
-    const { node, nextOffset } = parseDerAt(bytes, offset);
+    const { node, nextOffset } = parseDerAt(bytes, offset, depth);
     nodes.push(node);
     offset = nextOffset;
   }
@@ -291,53 +309,86 @@ export function derIntegerFromUnsignedBytes(bytes: Uint8Array): Uint8Array {
   return derWrap(TAG_INTEGER, slice);
 }
 
+function encodeOidSubidentifier(v: bigint, out: number[]): void {
+  if (v === 0n) {
+    out.push(0);
+    return;
+  }
+  const enc: number[] = [];
+  let cur = v;
+  while (cur > 0n) {
+    enc.unshift(Number(cur & 0x7fn));
+    cur >>= 7n;
+  }
+  for (let j = 0; j < enc.length - 1; j++) {
+    out.push(enc[j] | 0x80);
+  }
+  out.push(enc[enc.length - 1]);
+}
+
 export function derOid(oid: string): Uint8Array {
   const parts = oid.split(".").map((s) => {
     if (!/^\d+$/.test(s)) throw new InvalidDataError(`Invalid OID '${oid}'.`);
     return BigInt(s);
   });
   if (parts.length < 2) throw new InvalidDataError(`OID '${oid}' too short.`);
-  const first = Number(parts[0] * 40n + parts[1]);
-  const out: number[] = [first];
+  if (parts[0] > 2n) throw new InvalidDataError(`Invalid first OID arc in '${oid}'.`);
+  if (parts[0] < 2n && parts[1] >= 40n) {
+    throw new InvalidDataError(`Invalid second OID arc in '${oid}' (must be < 40 for root 0 or 1).`);
+  }
+  const out: number[] = [];
+  encodeOidSubidentifier(parts[0] * 40n + parts[1], out);
   for (let i = 2; i < parts.length; i++) {
-    let v = parts[i];
-    if (v === 0n) {
-      out.push(0);
-      continue;
-    }
-    const enc: number[] = [];
-    while (v > 0n) {
-      enc.unshift(Number(v & 0x7fn));
-      v >>= 7n;
-    }
-    for (let j = 0; j < enc.length - 1; j++) {
-      out.push(enc[j] | 0x80);
-    }
-    out.push(enc[enc.length - 1]);
+    encodeOidSubidentifier(parts[i], out);
   }
   return derWrap(TAG_OID, new Uint8Array(out));
 }
 
 export function decodeOid(content: Uint8Array): string {
   if (content.length === 0) throw new InvalidDataError("Empty OID.");
-  const first = content[0];
-  const arc0 = first < 40 ? 0 : first < 80 ? 1 : 2;
-  const arc1 = first - arc0 * 40;
-  const arcs: string[] = [String(arc0), String(arc1)];
-
+  const subids: bigint[] = [];
   let v = 0n;
   let inArc = false;
-  for (let i = 1; i < content.length; i++) {
+  let arcBytes = 0;
+
+  for (let i = 0; i < content.length; i++) {
     const b = content[i];
+    if (!inArc && b === 0x80) {
+      throw new InvalidDataError("Non-minimal OID subidentifier encoding.");
+    }
     v = (v << 7n) | BigInt(b & 0x7f);
     inArc = true;
+    arcBytes++;
+    if (arcBytes > 16) {
+      throw new InvalidDataError("OID subidentifier too large.");
+    }
     if ((b & 0x80) === 0) {
-      arcs.push(v.toString());
+      subids.push(v);
       v = 0n;
       inArc = false;
+      arcBytes = 0;
     }
   }
-  if (inArc) throw new InvalidDataError("Truncated OID.");
+  if (inArc || subids.length === 0) throw new InvalidDataError("Truncated OID.");
+
+  const first = subids[0];
+  let arc0: bigint;
+  let arc1: bigint;
+  if (first < 40n) {
+    arc0 = 0n;
+    arc1 = first;
+  } else if (first < 80n) {
+    arc0 = 1n;
+    arc1 = first - 40n;
+  } else {
+    arc0 = 2n;
+    arc1 = first - 80n;
+  }
+
+  const arcs: string[] = [arc0.toString(), arc1.toString()];
+  for (let i = 1; i < subids.length; i++) {
+    arcs.push(subids[i].toString());
+  }
   return arcs.join(".");
 }
 
@@ -358,12 +409,51 @@ export function decodeUnsignedBigInt(content: Uint8Array): bigint {
   return v;
 }
 
+function buildValidatedUtcDate(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  ms: number,
+  rawStr: string,
+): Date {
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    throw new InvalidDataError(`Invalid date/time components in '${rawStr}'.`);
+  }
+  const d = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getUTCFullYear() !== year ||
+    d.getUTCMonth() !== month - 1 ||
+    d.getUTCDate() !== day ||
+    d.getUTCHours() !== hour ||
+    d.getUTCMinutes() !== minute ||
+    d.getUTCSeconds() !== second
+  ) {
+    throw new InvalidDataError(`Invalid calendar date in '${rawStr}'.`);
+  }
+  return d;
+}
+
 export function decodeGeneralizedTime(content: Uint8Array): Date {
   const s = asciiDecode(content);
   const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.(\d+))?Z$/.exec(s);
   if (!m) throw new InvalidDataError(`Invalid GeneralizedTime '${s}'.`);
   const year = Number(m[1]);
-  const month = Number(m[2]) - 1;
+  const month = Number(m[2]);
   const day = Number(m[3]);
   const hour = Number(m[4]);
   const minute = Number(m[5]);
@@ -373,7 +463,7 @@ export function decodeGeneralizedTime(content: Uint8Array): Date {
     const frac = m[7].padEnd(3, "0").slice(0, 3);
     ms = Number(frac);
   }
-  return new Date(Date.UTC(year, month, day, hour, minute, second, ms));
+  return buildValidatedUtcDate(year, month, day, hour, minute, second, ms, s);
 }
 
 export function decodeAsn1Time(node: DerNode): Date {
@@ -386,15 +476,15 @@ export function decodeAsn1Time(node: DerNode): Date {
     if (!m) throw new InvalidDataError(`Invalid UTCTime '${s}'.`);
     const yy = Number(m[1]);
     const year = yy >= 50 ? 1900 + yy : 2000 + yy;
-    return new Date(
-      Date.UTC(
-        year,
-        Number(m[2]) - 1,
-        Number(m[3]),
-        Number(m[4]),
-        Number(m[5]),
-        Number(m[6]),
-      ),
+    return buildValidatedUtcDate(
+      year,
+      Number(m[2]),
+      Number(m[3]),
+      Number(m[4]),
+      Number(m[5]),
+      Number(m[6]),
+      0,
+      s,
     );
   }
   throw new InvalidDataError(`Unexpected time tag 0x${node.tag.toString(16)}.`);

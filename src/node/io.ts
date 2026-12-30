@@ -4,16 +4,19 @@ import { InvalidDataError } from "../core/store.js";
 import { parsePemBlocks } from "../signing/asn1.js";
 import { EvidenceRecord } from "../signing/ers/evidenceRecord.js";
 import {
+  BrowserLocalSignerFactory,
+  BrowserLocalVerifierFactory,
   type LocalSigner,
-  NobleLocalSigner,
-  NobleLocalVerifier,
+  type SoftwareLocalSigner,
+  type SoftwareLocalVerifier,
 } from "../signing/localSigner.js";
 import { Rfc3161TimestampClient } from "../signing/rfc3161.js";
 import type { SignatureAlgorithm } from "../signing/signatureAlgorithm.js";
 import { SignedSnapshot } from "../signing/signedSnapshot.js";
 import type { ParsedX509Certificate } from "../signing/x509.js";
+import { TOOL_VERSION } from "../version.js";
 
-/** Loads a {@link NobleLocalSigner} from PEM files on disk (Node.js). */
+/** Loads a {@link SoftwareLocalSigner} (standalone or hybrid) from PEM files on disk (Node.js). */
 export function loadSignerFromPemFile(
   privatePemPath: string,
   options: {
@@ -21,7 +24,7 @@ export function loadSignerFromPemFile(
     certPemPath?: string | null;
     algorithm?: SignatureAlgorithm | null;
   } = {},
-): NobleLocalSigner {
+): SoftwareLocalSigner {
   const privPem = fs.readFileSync(privatePemPath, "utf8");
   let certDer: Uint8Array | null = null;
   if (options.certPemPath) {
@@ -33,18 +36,18 @@ export function loadSignerFromPemFile(
     certDer = certBlock.der;
   }
 
-  return NobleLocalSigner.fromPkcs8Pem(privPem, {
+  return BrowserLocalSignerFactory.fromPkcs8Pem(privPem, {
     expectedAlgorithm: options.algorithm ?? null,
     certificateDer: certDer,
   });
 }
 
-/** Loads a {@link NobleLocalVerifier} from a PEM public key file on disk (Node.js). */
+/** Loads a {@link SoftwareLocalVerifier} (standalone or hybrid) from a PEM public key file on disk (Node.js). */
 export function loadVerifierFromPemFile(
   publicPemPath: string,
   expectedOid?: string,
-): NobleLocalVerifier {
-  return NobleLocalVerifier.fromSpkiPem(fs.readFileSync(publicPemPath, "utf8"), expectedOid);
+): SoftwareLocalVerifier {
+  return BrowserLocalVerifierFactory.fromSpkiPem(fs.readFileSync(publicPemPath, "utf8"), expectedOid);
 }
 
 /** Loads X.509 trust anchor certificates from a PEM bundle file on disk (Node.js). */
@@ -83,7 +86,7 @@ export function buildNodeStandardAttributes(
   const dict: Record<string, string> = {
     host: os.hostname(),
     process_id: String(process.pid),
-    tool_version: options.customTool ?? "@vanaheimr/mmr 0.1.0",
+    tool_version: options.customTool ?? TOOL_VERSION,
     os: `${os.platform()} ${os.release()}`,
     runtime: `node ${process.version}`,
   };
@@ -92,17 +95,24 @@ export function buildNodeStandardAttributes(
   return dict;
 }
 
-/** Node.js factory supporting both PEM string and filesystem PEM loading. */
+/** Node.js factory supporting both PEM string and filesystem PEM loading (standalone + hybrid). */
 export class LocalSignerFactory {
-  static generate(algorithm: SignatureAlgorithm): NobleLocalSigner {
-    return NobleLocalSigner.generate(algorithm);
+  static generate(algorithm: SignatureAlgorithm): SoftwareLocalSigner {
+    return BrowserLocalSignerFactory.generate(algorithm);
+  }
+
+  static fromPkcs8Der(
+    der: Uint8Array,
+    options: { expectedAlgorithm?: SignatureAlgorithm | null; certificateDer?: Uint8Array | null } = {},
+  ): SoftwareLocalSigner {
+    return BrowserLocalSignerFactory.fromPkcs8Der(der, options);
   }
 
   static fromPkcs8Pem(
     pem: string,
     options: { expectedAlgorithm?: SignatureAlgorithm | null; certificateDer?: Uint8Array | null } = {},
-  ): NobleLocalSigner {
-    return NobleLocalSigner.fromPkcs8Pem(pem, options);
+  ): SoftwareLocalSigner {
+    return BrowserLocalSignerFactory.fromPkcs8Pem(pem, options);
   }
 
   static loadFromPem(
@@ -110,7 +120,7 @@ export class LocalSignerFactory {
     publicPemPath?: string | null,
     certPemPath?: string | null,
     algorithm?: SignatureAlgorithm | null,
-  ): NobleLocalSigner {
+  ): SoftwareLocalSigner {
     return loadSignerFromPemFile(privatePemPath, {
       publicPemPath,
       certPemPath,
@@ -119,23 +129,25 @@ export class LocalSignerFactory {
   }
 
   static exportPrivateKeyPem(signer: LocalSigner): string {
-    if (signer instanceof NobleLocalSigner) return signer.exportPrivateKeyPem();
-    throw new Error("Signer does not support PEM export.");
+    return BrowserLocalSignerFactory.exportPrivateKeyPem(signer);
   }
 
   static exportPublicKeyPem(signer: LocalSigner): string {
-    if (signer instanceof NobleLocalSigner) return signer.exportPublicKeyPem();
-    throw new Error("Signer does not support PEM export.");
+    return BrowserLocalSignerFactory.exportPublicKeyPem(signer);
   }
 }
 
-/** Node.js verifier factory supporting both PEM string and filesystem PEM loading. */
+/** Node.js verifier factory supporting both PEM string and filesystem PEM loading (standalone + hybrid). */
 export class LocalVerifierFactory {
-  static fromSpkiPem(pem: string, expectedOid?: string): NobleLocalVerifier {
-    return NobleLocalVerifier.fromSpkiPem(pem, expectedOid);
+  static fromSpkiDer(der: Uint8Array, expectedOid?: string): SoftwareLocalVerifier {
+    return BrowserLocalVerifierFactory.fromSpkiDer(der, expectedOid);
   }
 
-  static loadFromPem(publicPemPath: string, expectedOid?: string): NobleLocalVerifier {
+  static fromSpkiPem(pem: string, expectedOid?: string): SoftwareLocalVerifier {
+    return BrowserLocalVerifierFactory.fromSpkiPem(pem, expectedOid);
+  }
+
+  static loadFromPem(publicPemPath: string, expectedOid?: string): SoftwareLocalVerifier {
     return loadVerifierFromPemFile(publicPemPath, expectedOid);
   }
 }

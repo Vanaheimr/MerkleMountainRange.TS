@@ -6,8 +6,9 @@ import { DefaultFrameFormat } from "../core/frameFormat.js";
 import { fixedTimeEquals, Sha256MmrHasher } from "../core/hasher.js";
 import { MerkleMountainRange } from "../core/mmr.js";
 import { MmrPosition } from "../core/mmrPosition.js";
+import { RotatingSecureLog, SegmentGenesisAnchor } from "../core/rotatingSecureLog.js";
 import { SecureLog } from "../core/secureLog.js";
-import { InMemoryMmrStore } from "../core/store.js";
+import { InMemoryMmrStore, NotSupportedError } from "../core/store.js";
 import { FileMmrStore } from "../node/fileMmrStore.js";
 import {
   buildNodeStandardAttributes,
@@ -20,7 +21,7 @@ import {
   writeSignedSnapshotFile,
 } from "../node/io.js";
 import { EvidenceRecord } from "../signing/ers/evidenceRecord.js";
-import { NobleLocalSigner } from "../signing/localSigner.js";
+import { buildHybridPreImage, NobleLocalSigner } from "../signing/localSigner.js";
 import { Rfc3161TimestampClient } from "../signing/rfc3161.js";
 import {
   parseHashName,
@@ -28,11 +29,12 @@ import {
   SignatureAlgorithmInfo,
 } from "../signing/signatureAlgorithm.js";
 import { SignedSnapshot } from "../signing/signedSnapshot.js";
-import { compareOrdinal } from "../signing/snapshotRecord.js";
+import { compareOrdinal, SnapshotRecord } from "../signing/snapshotRecord.js";
 import { SnapshotSigner } from "../signing/snapshotSigner.js";
 import { SnapshotVerifier, type VerificationResult } from "../signing/snapshotVerifier.js";
 import {
   CliArgError,
+  extractCommand,
   getOption,
   hasFlag,
   positional,
@@ -40,9 +42,12 @@ import {
   toHexUpper,
 } from "./cliArgs.js";
 import {
+  type AppendJsonResult,
+  type CheckVectorsJsonResult,
   type ErsVerifyJsonResult,
   type InfoJsonResult,
   type SnapshotCheckJson,
+  type VerifyChainJsonResult,
   type VerifyJsonResult,
   type VerifySnapshotJsonResult,
   writeJson,
@@ -65,6 +70,17 @@ function logWarn(args: string[], io: CliIo, msg: string): void {
   io.stderr.write(`WARN: ${msg}\n`);
 }
 
+function parseInt64(raw: string, flagName: string): bigint {
+  if (!/^-?\d+$/.test(raw.trim())) {
+    throw new CliArgError(`Invalid int64 value for ${flagName}: '${raw}'`);
+  }
+  const v = BigInt(raw.trim());
+  if (v < -(1n << 63n) || v > (1n << 63n) - 1n) {
+    throw new CliArgError(`Value for ${flagName} out of signed 64-bit range: '${raw}'`);
+  }
+  return v;
+}
+
 export function runInfo(args: string[], io: CliIo = defaultIo): number {
   const dir = positional(args, 0);
   if (!dir) {
@@ -72,7 +88,7 @@ export function runInfo(args: string[], io: CliIo = defaultIo): number {
     return 2;
   }
   const json = hasFlag(args, "--json");
-  const log = SecureLog.open(dir);
+  const log = SecureLog.openReadOnly(dir);
   try {
     const snap = log.currentSnapshot();
     if (json) {
@@ -100,11 +116,64 @@ export function runInfo(args: string[], io: CliIo = defaultIo): number {
   }
 }
 
+export function runAppend(args: string[], io: CliIo = defaultIo): number {
+  const dir = positional(args, 0);
+  if (!dir) {
+    io.stderr.write(
+      "Usage: vmmr append DIR --data UTF8 [--producer ID --seq INT64] [--json]\n",
+    );
+    return 2;
+  }
+  const data = requiredOption(args, "--data");
+  const producer = getOption(args, "--producer");
+  const seqStr = getOption(args, "--seq");
+  const json = hasFlag(args, "--json");
+
+  if (seqStr !== undefined && producer === undefined) {
+    throw new CliArgError("--seq requires --producer");
+  }
+  const appendOpts =
+    producer !== undefined
+      ? {
+          producerId: producer,
+          producerSequence: seqStr !== undefined ? parseInt64(seqStr, "--seq") : 0n,
+        }
+      : undefined;
+
+  const log = SecureLog.open(dir);
+  try {
+    const res = log.append(data, appendOpts);
+    const snap = log.currentSnapshot();
+    if (json) {
+      const payload: AppendJsonResult = {
+        Command: "append",
+        Directory: dir,
+        LeafIndex: Number(res.leafIndex),
+        LeafPosition: Number(res.leafPosition),
+        MmrSize: Number(snap.mmrSize),
+        LeafCount: Number(snap.leafCount),
+        Root: toHexUpper(snap.root),
+      };
+      writeJson(payload, io.stdout);
+      return 0;
+    }
+
+    io.stdout.write(`LeafIndex    : ${res.leafIndex}\n`);
+    io.stdout.write(`LeafPosition : ${res.leafPosition}\n`);
+    io.stdout.write(`MMR size     : ${snap.mmrSize}\n`);
+    io.stdout.write(`Leaf count   : ${snap.leafCount}\n`);
+    io.stdout.write(`Root         : ${toHexUpper(snap.root)}\n`);
+    return 0;
+  } finally {
+    log.close();
+  }
+}
+
 export function runVerify(args: string[], io: CliIo = defaultIo): number {
   const dir = positional(args, 0);
   if (!dir) {
     io.stderr.write(
-      "Usage: vmmr verify DIR [--snapshot FILE] [--public-key PEM] [--tsa-trust PEM] [--signer-trust PEM] [--check-revocation] [--json]\n",
+      "Usage: vmmr verify DIR [--recover] [--snapshot FILE] [--public-key PEM] [--tsa-trust PEM] [--signer-trust PEM] [--check-revocation] [--json]\n",
     );
     return 2;
   }
@@ -115,9 +184,16 @@ export function runVerify(args: string[], io: CliIo = defaultIo): number {
   const signerTrustPath = getOption(args, "--signer-trust");
   SignatureAlgorithmInfo.parsePqcBackend(getOption(args, "--pqc-backend") ?? "auto");
   const checkRev = hasFlag(args, "--check-revocation");
+  const recover = hasFlag(args, "--recover");
   const json = hasFlag(args, "--json");
 
-  const log = SecureLog.open(dir);
+  if (checkRev) {
+    throw new NotSupportedError(
+      "Certificate revocation checking (CRL/OCSP) is not supported in pure TypeScript.",
+    );
+  }
+
+  const log = recover ? SecureLog.open(dir) : SecureLog.openReadOnly(dir);
   try {
     logInfo(
       args,
@@ -223,11 +299,38 @@ export function runVerify(args: string[], io: CliIo = defaultIo): number {
   }
 }
 
+export function runVerifyChain(args: string[], io: CliIo = defaultIo): number {
+  const dir = positional(args, 0);
+  if (!dir) {
+    io.stderr.write("Usage: vmmr verify-chain ROOT_DIR [--json]\n");
+    return 2;
+  }
+  const json = hasFlag(args, "--json");
+  const result = RotatingSecureLog.verifyChainReadOnly(dir);
+
+  if (json) {
+    const payload: VerifyChainJsonResult = {
+      Command: "verify-chain",
+      Directory: dir,
+      Verified: result.verified,
+      SegmentCount: result.segmentCount,
+    };
+    writeJson(payload, io.stdout);
+  } else {
+    logInfo(
+      args,
+      io,
+      `Chain ${dir}: ${result.segmentCount} segment(s) — ${result.verified ? "VERIFIED OK" : "VERIFICATION FAILED"}`,
+    );
+  }
+  return result.verified ? 0 : 1;
+}
+
 export async function runSign(args: string[], io: CliIo = defaultIo): Promise<number> {
   const dir = positional(args, 0);
   if (!dir) {
     io.stderr.write(
-      "Usage: vmmr sign DIR --key PEM [--cert PEM] [--signer-id ID] [--algorithm NAME] [--tsa URL] [--out FILE] [--public-key PEM] [--standard-attrs] [--operator ID] [--build-hash HASH] [--attr KEY=VALUE]*\n",
+      "Usage: vmmr sign DIR --key PEM [--cert PEM] [--signer-id ID] [--algorithm NAME] [--tsa URL] [--tsa-hash ALG] [--out FILE] [--public-key PEM] [--standard-attrs] [--operator ID] [--build-hash HASH] [--attr KEY=VALUE]*\n",
     );
     return 2;
   }
@@ -237,16 +340,18 @@ export async function runSign(args: string[], io: CliIo = defaultIo): Promise<nu
   const signerId = getOption(args, "--signer-id") ?? os.hostname();
   const algName = getOption(args, "--algorithm");
   const tsaUrl = getOption(args, "--tsa");
+  const tsaHashName = getOption(args, "--tsa-hash");
   const outPath = getOption(args, "--out") ?? path.join(dir, "snapshot.bin");
   const pubKey = getOption(args, "--public-key");
   SignatureAlgorithmInfo.parsePqcBackend(getOption(args, "--pqc-backend") ?? "auto");
 
+  const tsaHashAlg = tsaHashName ? parseHashName(tsaHashName) : "SHA256";
   const stdAttrs = hasFlag(args, "--standard-attrs");
   const opId = getOption(args, "--operator");
   const bh = getOption(args, "--build-hash");
   const attrs = buildAttributes(args, stdAttrs, opId, bh);
 
-  const log = SecureLog.open(dir);
+  const log = SecureLog.openReadOnly(dir);
   try {
     const snap = log.currentSnapshot();
     logInfo(args, io, `Snapshot: size=${snap.mmrSize} leaves=${snap.leafCount}`);
@@ -254,15 +359,19 @@ export async function runSign(args: string[], io: CliIo = defaultIo): Promise<nu
 
     const parsedAlg = algName ? SignatureAlgorithmInfo.parseName(algName) : null;
     const signer = LocalSignerFactory.loadFromPem(keyPath, pubKey, certPath, parsedAlg);
-    logInfo(args, io, `Signing with OID ${signer.algorithmOid}`);
+    try {
+      logInfo(args, io, `Signing with OID ${signer.algorithmOid}`);
 
-    const tsa = tsaUrl ? new Rfc3161TimestampClient(tsaUrl) : null;
-    const snapshotSigner = new SnapshotSigner(signer, tsa);
-    const signed = await snapshotSigner.sign(snap, signerId, { attributes: attrs });
-    writeSignedSnapshotFile(signed, outPath);
+      const tsa = tsaUrl ? new Rfc3161TimestampClient(tsaUrl) : null;
+      const snapshotSigner = new SnapshotSigner(signer, tsa, tsaHashAlg);
+      const signed = await snapshotSigner.sign(snap, signerId, { attributes: attrs });
+      writeSignedSnapshotFile(signed, outPath);
 
-    logInfo(args, io, `Wrote signed snapshot to ${outPath} (${fs.statSync(outPath).size} bytes)`);
-    return 0;
+      logInfo(args, io, `Wrote signed snapshot to ${outPath} (${fs.statSync(outPath).size} bytes)`);
+      return 0;
+    } finally {
+      signer.close();
+    }
   } finally {
     log.close();
   }
@@ -308,6 +417,12 @@ export function runVerifySnapshot(args: string[], io: CliIo = defaultIo): number
   SignatureAlgorithmInfo.parsePqcBackend(getOption(args, "--pqc-backend") ?? "auto");
   const checkRev = hasFlag(args, "--check-revocation");
   const json = hasFlag(args, "--json");
+
+  if (checkRev) {
+    throw new NotSupportedError(
+      "Certificate revocation checking (CRL/OCSP) is not supported in pure TypeScript.",
+    );
+  }
 
   const signed = readSignedSnapshotFile(filePath);
   const verifier = LocalVerifierFactory.loadFromPem(pubKeyPath, signed.localSignatureAlgorithmOid);
@@ -358,7 +473,11 @@ export function runVerifySnapshot(args: string[], io: CliIo = defaultIo): number
     logInfo(args, io, `Created at       : ${signed.record.createdAt.toISOString()}`);
     logInfo(args, io, `MMR size / leaves: ${signed.record.mmrSize} / ${signed.record.leafCount}`);
     logInfo(args, io, `Root             : ${toHexUpper(signed.record.root)}`);
-    logInfo(args, io, `Local sig alg    : ${algName ?? "unknown"} (${signed.localSignatureAlgorithmOid})`);
+    logInfo(
+      args,
+      io,
+      `Local sig alg    : ${algName ?? "unknown"} (${signed.localSignatureAlgorithmOid})`,
+    );
     logInfo(args, io, `Local signature  : ${v.localSignatureValid ? "OK" : "FAIL"}`);
     if (signed.record.attributes) {
       const keys = Object.keys(signed.record.attributes).sort(compareOrdinal);
@@ -382,22 +501,26 @@ export function runKeygen(args: string[], io: CliIo = defaultIo): number {
 
   const alg = SignatureAlgorithmInfo.parseName(algName);
   const signer = LocalSignerFactory.generate(alg);
-
-  io.stdout.write(`Generating ${alg} keypair (NobleLocalSigner) ...\n`);
-  fs.writeFileSync(privPath, signer.exportPrivateKeyPem(), {
-    encoding: "utf8",
-    mode: process.platform === "win32" ? undefined : 0o600,
-  });
-  io.stdout.write(`Wrote private key to ${privPath}\n`);
-  if (pubPath) {
-    fs.writeFileSync(pubPath, signer.exportPublicKeyPem(), "utf8");
-    io.stdout.write(`Wrote public  key to ${pubPath}\n`);
+  try {
+    io.stdout.write(`Generating ${alg} keypair (${signer.constructor.name}) ...\n`);
+    fs.writeFileSync(privPath, signer.exportPrivateKeyPem(), {
+      encoding: "utf8",
+      mode: process.platform === "win32" ? undefined : 0o600,
+    });
+    io.stdout.write(`Wrote private key to ${privPath}\n`);
+    if (pubPath) {
+      fs.writeFileSync(pubPath, signer.exportPublicKeyPem(), "utf8");
+      io.stdout.write(`Wrote public  key to ${pubPath}\n`);
+    }
+    return 0;
+  } finally {
+    signer.close();
   }
-  return 0;
 }
 
 export async function runErs(args: string[], io: CliIo = defaultIo): Promise<number> {
-  if (args.length === 0) {
+  const { command: sub, subArgs: rest } = extractCommand(args);
+  if (!sub) {
     io.stdout.write(
       "ers create   SNAPSHOT [--tsa URL] --out ER_FILE [--hash sha256]\n" +
         "ers renew-ts ER_FILE  --tsa URL --out ER_FILE\n" +
@@ -406,9 +529,6 @@ export async function runErs(args: string[], io: CliIo = defaultIo): Promise<num
     );
     return 2;
   }
-
-  const sub = args[0];
-  const rest = args.slice(1);
 
   switch (sub) {
     case "create": {
@@ -431,7 +551,7 @@ export async function runErs(args: string[], io: CliIo = defaultIo): Promise<num
           return 2;
         }
         const tsa = new Rfc3161TimestampClient(tsaUrl);
-        er = await EvidenceRecord.create(signed.record.toCanonicalBytes(), tsa, hashAlg);
+        er = await EvidenceRecord.create(signed.getRecordBytes(), tsa, hashAlg);
       }
       writeEvidenceRecordFile(er, outPath);
       logInfo(rest, io, `Wrote EvidenceRecord to ${outPath} (${fs.statSync(outPath).size} bytes)`);
@@ -469,7 +589,7 @@ export async function runErs(args: string[], io: CliIo = defaultIo): Promise<num
       const er = readEvidenceRecordFile(erPath);
       const signed = readSignedSnapshotFile(dataPath);
       const tsa = new Rfc3161TimestampClient(tsaUrl);
-      const renewed = await er.renewHashAlgorithm(signed.record.toCanonicalBytes(), hashAlg, tsa);
+      const renewed = await er.renewHashAlgorithm(signed.getRecordBytes(), hashAlg, tsa);
       writeEvidenceRecordFile(renewed, outPath);
       return 0;
     }
@@ -487,13 +607,19 @@ export async function runErs(args: string[], io: CliIo = defaultIo): Promise<num
       const checkRev = hasFlag(rest, "--check-revocation");
       const json = hasFlag(rest, "--json");
 
+      if (checkRev) {
+        throw new NotSupportedError(
+          "Certificate revocation checking (CRL/OCSP) is not supported in pure TypeScript.",
+        );
+      }
+
       const er = readEvidenceRecordFile(erPath);
       const signed = readSignedSnapshotFile(dataPath);
       const tsaTrust = tsaTrustPath
         ? loadTrustAnchorsFromPemFile(tsaTrustPath)
         : null;
 
-      const { valid, details } = er.verify(signed.record.toCanonicalBytes(), {
+      const { valid, details } = er.verify(signed.getRecordBytes(), {
         trustAnchors: tsaTrust,
         checkRevocation: checkRev,
       });
@@ -527,6 +653,300 @@ export async function runErs(args: string[], io: CliIo = defaultIo): Promise<num
   }
 }
 
+interface GoldenVectorsFile {
+  positionMath?: {
+    heights?: Array<{ position: number; height: number }>;
+    leafCountToSize?: Array<{ leafCount: number; mmrSize: number; peaks: number[] }>;
+    validSizes?: Array<{ size: number; isValid: boolean; largestValidAtOrBelow: number }>;
+  };
+  hashVectors?: {
+    leafPos1Hello?: string;
+    internalPos3?: string;
+    bagSize11?: string;
+    rootEmpty?: string;
+    rootSize11?: string;
+  };
+  mmrRoots?: Array<{
+    leafCount: number;
+    mmrSize: number;
+    leafPosition?: number;
+    leafHash?: string;
+    root: string;
+  }>;
+  secureLogVector?: {
+    entryCount: number;
+    mmrSize: number;
+    root: string;
+    mmrDatHex: string;
+    logDatHex: string;
+    logIdxHex: string;
+    producersIdxHex?: string;
+  };
+  wireFormats?: {
+    segmentGenesisAnchorHex?: string;
+    snapshotRecordV2Hex?: string;
+    signedSnapshotHex?: string;
+    evidenceRecordDerHex?: string;
+  };
+  hybridVector?: {
+    algorithm?: string;
+    hybridOid?: string;
+    messageUtf8?: string;
+    messageHex?: string;
+    preImageHex?: string;
+    publicKeyPem?: string;
+    privateKeyPem?: string;
+    signatureHex?: string;
+  };
+}
+
+export function runCheckVectors(args: string[], io: CliIo = defaultIo): number {
+  const filePath = positional(args, 0);
+  if (!filePath) {
+    io.stderr.write("Usage: vmmr check-vectors GOLDEN_VECTORS.json [--json]\n");
+    return 2;
+  }
+  const json = hasFlag(args, "--json");
+  const raw = fs.readFileSync(filePath, "utf8");
+  const vectors = JSON.parse(raw) as GoldenVectorsFile;
+
+  let checksRun = 0;
+  const failures: string[] = [];
+
+  const check = (label: string, cond: boolean, detail?: string) => {
+    checksRun++;
+    if (!cond) {
+      failures.push(detail ? `${label}: ${detail}` : label);
+    }
+  };
+
+  // 1) positionMath
+  if (vectors.positionMath) {
+    for (const h of vectors.positionMath.heights ?? []) {
+      const actual = MmrPosition.height(BigInt(h.position));
+      check(
+        `positionMath.height(${h.position})`,
+        actual === h.height,
+        `expected ${h.height}, got ${actual}`,
+      );
+    }
+    for (const lc of vectors.positionMath.leafCountToSize ?? []) {
+      const actualSize = Number(MmrPosition.leafCountToSize(BigInt(lc.leafCount)));
+      check(
+        `positionMath.leafCountToSize(${lc.leafCount})`,
+        actualSize === lc.mmrSize,
+        `expected ${lc.mmrSize}, got ${actualSize}`,
+      );
+      const actualPeaks = MmrPosition.peaks(BigInt(lc.mmrSize)).map(Number);
+      check(
+        `positionMath.peaks(${lc.mmrSize})`,
+        JSON.stringify(actualPeaks) === JSON.stringify(lc.peaks),
+        `expected ${JSON.stringify(lc.peaks)}, got ${JSON.stringify(actualPeaks)}`,
+      );
+    }
+    for (const vs of vectors.positionMath.validSizes ?? []) {
+      const actualValid = MmrPosition.isValidSize(BigInt(vs.size));
+      check(
+        `positionMath.isValidSize(${vs.size})`,
+        actualValid === vs.isValid,
+        `expected ${vs.isValid}, got ${actualValid}`,
+      );
+      const actualLargest = Number(MmrPosition.largestValidSizeAtOrBelow(BigInt(vs.size)));
+      check(
+        `positionMath.largestValidAtOrBelow(${vs.size})`,
+        actualLargest === vs.largestValidAtOrBelow,
+        `expected ${vs.largestValidAtOrBelow}, got ${actualLargest}`,
+      );
+    }
+  }
+
+  // 2) hashVectors
+  const hasher = new Sha256MmrHasher();
+  if (vectors.hashVectors) {
+    const hv = vectors.hashVectors;
+    const left32 = new Uint8Array(32).fill(0x11);
+    const right32 = new Uint8Array(32).fill(0x22);
+
+    if (hv.leafPos1Hello !== undefined) {
+      const got = toHexUpper(hasher.hashLeaf(1n, Buffer.from("hello", "utf8")));
+      check("hashVectors.leafPos1Hello", got === hv.leafPos1Hello.toUpperCase(), `got ${got}`);
+    }
+    if (hv.internalPos3 !== undefined) {
+      const got = toHexUpper(hasher.hashInternal(3n, left32, right32));
+      check("hashVectors.internalPos3", got === hv.internalPos3.toUpperCase(), `got ${got}`);
+    }
+    if (hv.bagSize11 !== undefined) {
+      const got = toHexUpper(hasher.hashBag(11n, left32, right32));
+      check("hashVectors.bagSize11", got === hv.bagSize11.toUpperCase(), `got ${got}`);
+    }
+    if (hv.rootEmpty !== undefined) {
+      const got = toHexUpper(hasher.hashRoot(0n, new Uint8Array(0)));
+      check("hashVectors.rootEmpty", got === hv.rootEmpty.toUpperCase(), `got ${got}`);
+    }
+    if (hv.rootSize11 !== undefined) {
+      const got = toHexUpper(hasher.hashRoot(11n, left32));
+      check("hashVectors.rootSize11", got === hv.rootSize11.toUpperCase(), `got ${got}`);
+    }
+  }
+
+  // 3) mmrRoots
+  if (vectors.mmrRoots && vectors.mmrRoots.length > 0) {
+    const store = new InMemoryMmrStore(hasher.hashSize);
+    const mmr = new MerkleMountainRange(store, hasher);
+    try {
+      for (const entry of vectors.mmrRoots) {
+        if (entry.leafCount === 0) {
+          const gotRoot = toHexUpper(mmr.computeRoot());
+          check("mmrRoots[0].mmrSize", Number(mmr.size) === entry.mmrSize);
+          check("mmrRoots[0].root", gotRoot === entry.root.toUpperCase(), `got ${gotRoot}`);
+        } else {
+          const r = mmr.append(Buffer.from(`event-${entry.leafCount - 1}`, "utf8"));
+          check(
+            `mmrRoots[${entry.leafCount}].mmrSize`,
+            Number(r.newSize) === entry.mmrSize,
+            `expected ${entry.mmrSize}, got ${r.newSize}`,
+          );
+          if (entry.leafPosition !== undefined) {
+            check(
+              `mmrRoots[${entry.leafCount}].leafPosition`,
+              Number(r.leafPosition) === entry.leafPosition,
+            );
+          }
+          if (entry.leafHash !== undefined) {
+            const gotLeaf = toHexUpper(r.leafHash);
+            check(
+              `mmrRoots[${entry.leafCount}].leafHash`,
+              gotLeaf === entry.leafHash.toUpperCase(),
+              `got ${gotLeaf}`,
+            );
+          }
+          const gotRoot = toHexUpper(r.root);
+          check(
+            `mmrRoots[${entry.leafCount}].root`,
+            gotRoot === entry.root.toUpperCase(),
+            `got ${gotRoot}`,
+          );
+        }
+      }
+    } finally {
+      mmr.close();
+    }
+  }
+
+  // 4) secureLogVector
+  if (vectors.secureLogVector) {
+    const slv = vectors.secureLogVector;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vmmr-vec-check-"));
+    try {
+      fs.writeFileSync(path.join(tmp, "mmr.dat"), Buffer.from(slv.mmrDatHex, "hex"));
+      fs.writeFileSync(path.join(tmp, "log.dat"), Buffer.from(slv.logDatHex, "hex"));
+      fs.writeFileSync(path.join(tmp, "log.idx"), Buffer.from(slv.logIdxHex, "hex"));
+      if (slv.producersIdxHex) {
+        fs.writeFileSync(path.join(tmp, "producers.idx"), Buffer.from(slv.producersIdxHex, "hex"));
+      }
+      const log = SecureLog.openReadOnly(tmp);
+      try {
+        check("secureLogVector.entryCount", Number(log.entryCount) === slv.entryCount);
+        check("secureLogVector.mmrSize", Number(log.mmrSize) === slv.mmrSize);
+        const gotRoot = toHexUpper(log.computeRoot());
+        check("secureLogVector.root", gotRoot === slv.root.toUpperCase(), `got ${gotRoot}`);
+        check("secureLogVector.internalConsistency", log.verifyInternalConsistency());
+        for (let i = 0n; i < log.entryCount; i++) {
+          check(`secureLogVector.verifyEntry(${i})`, log.verifyEntry(i));
+        }
+      } finally {
+        log.close();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 5) wireFormats
+  if (vectors.wireFormats) {
+    const wf = vectors.wireFormats;
+    if (wf.segmentGenesisAnchorHex) {
+      const expected = wf.segmentGenesisAnchorHex.toUpperCase();
+      const parsed = SegmentGenesisAnchor.tryParse(new Uint8Array(Buffer.from(expected, "hex")));
+      check("wireFormats.segmentGenesisAnchor.parse", parsed !== null);
+      if (parsed) {
+        const reencoded = toHexUpper(parsed.toBytes());
+        check("wireFormats.segmentGenesisAnchor.roundtrip", reencoded === expected);
+      }
+    }
+    if (wf.snapshotRecordV2Hex) {
+      const expected = wf.snapshotRecordV2Hex.toUpperCase();
+      const parsed = SnapshotRecord.parseCanonical(new Uint8Array(Buffer.from(expected, "hex")));
+      const reencoded = toHexUpper(parsed.toCanonicalBytes());
+      check("wireFormats.snapshotRecordV2.roundtrip", reencoded === expected);
+    }
+    if (wf.signedSnapshotHex) {
+      const expected = wf.signedSnapshotHex.toUpperCase();
+      const parsed = SignedSnapshot.parse(new Uint8Array(Buffer.from(expected, "hex")));
+      const reencoded = toHexUpper(parsed.serialize());
+      check("wireFormats.signedSnapshot.roundtrip", reencoded === expected);
+    }
+    if (wf.evidenceRecordDerHex) {
+      const expected = wf.evidenceRecordDerHex.toUpperCase();
+      const parsed = EvidenceRecord.decode(new Uint8Array(Buffer.from(expected, "hex")));
+      const reencoded = toHexUpper(parsed.encode());
+      check("wireFormats.evidenceRecordDer.roundtrip", reencoded === expected);
+    }
+  }
+
+  // 6) Optional hybridVector
+  if (vectors.hybridVector) {
+    const hv = vectors.hybridVector;
+    const hybridOid =
+      hv.hybridOid ??
+      (hv.algorithm ? SignatureAlgorithmInfo.getOid(SignatureAlgorithmInfo.parseName(hv.algorithm)) : undefined);
+    const msgBytes =
+      hv.messageHex !== undefined
+        ? new Uint8Array(Buffer.from(hv.messageHex, "hex"))
+        : hv.messageUtf8 !== undefined
+          ? new Uint8Array(Buffer.from(hv.messageUtf8, "utf8"))
+          : undefined;
+
+    if (hv.preImageHex && hybridOid && msgBytes) {
+      const gotPre = toHexUpper(buildHybridPreImage(hybridOid, msgBytes));
+      check("hybridVector.preImage", gotPre === hv.preImageHex.toUpperCase(), `got ${gotPre}`);
+    }
+    if (hv.publicKeyPem && hv.signatureHex && msgBytes) {
+      const verifier = LocalVerifierFactory.fromSpkiPem(hv.publicKeyPem, hybridOid);
+      const sigBytes = new Uint8Array(Buffer.from(hv.signatureHex, "hex"));
+      check("hybridVector.verify", verifier.verify(msgBytes, sigBytes));
+    }
+    if (hv.privateKeyPem && msgBytes) {
+      const signer = LocalSignerFactory.fromPkcs8Pem(hv.privateKeyPem);
+      try {
+        const freshSig = signer.sign(msgBytes);
+        check("hybridVector.privateKeyRoundtrip", signer.toVerifier().verify(msgBytes, freshSig));
+      } finally {
+        signer.close();
+      }
+    }
+  }
+
+  const verified = failures.length === 0 && checksRun > 0;
+  if (json) {
+    const payload: CheckVectorsJsonResult = {
+      Command: "check-vectors",
+      Verified: verified,
+      ChecksRun: checksRun,
+      Failures: failures,
+    };
+    writeJson(payload, io.stdout);
+  } else {
+    logInfo(
+      args,
+      io,
+      `Golden vectors: ${checksRun - failures.length}/${checksRun} passed — ${verified ? "VERIFIED OK" : "VERIFICATION FAILED"}`,
+    );
+    for (const f of failures) logWarn(args, io, f);
+  }
+  return verified ? 0 : 1;
+}
+
 export async function runSelfTest(io: CliIo = defaultIo): Promise<number> {
   const assert = (cond: boolean, msg: string) => {
     if (!cond) throw new Error(`assertion failed: ${msg}`);
@@ -558,14 +978,22 @@ export async function runSelfTest(io: CliIo = defaultIo): Promise<number> {
     }
     const root = mmr.computeRoot();
     for (let li = 0n; li < 19n; li++) {
-      assert(MerkleMountainRange.verifyInclusionProof(hasher, mmr.createInclusionProof(li), root), `proof[${li}]`);
+      assert(
+        MerkleMountainRange.verifyInclusionProof(hasher, mmr.createInclusionProof(li), root),
+        `proof[${li}]`,
+      );
     }
     const sizes = [...rootBySize.keys()];
     for (let i = 0; i < sizes.length; i++) {
       for (let j = i; j < sizes.length; j++) {
         const cp = mmr.createConsistencyProof(sizes[i], sizes[j]);
         assert(
-          MerkleMountainRange.verifyConsistencyProof(hasher, cp, rootBySize.get(sizes[i])!, rootBySize.get(sizes[j])!),
+          MerkleMountainRange.verifyConsistencyProof(
+            hasher,
+            cp,
+            rootBySize.get(sizes[i])!,
+            rootBySize.get(sizes[j])!,
+          ),
           `consistency ${sizes[i]} -> ${sizes[j]}`,
         );
       }
@@ -620,30 +1048,35 @@ export async function runSelfTest(io: CliIo = defaultIo): Promise<number> {
       fs.rmSync(dir2, { recursive: true, force: true });
     }
 
-    io.stdout.write("[5] Snapshot signing (ECDSA, Ed25519, ML-DSA-65, SLH-DSA-SHA2-128f)\n");
+    io.stdout.write("[5] Snapshot signing (ECDSA, Ed25519, ML-DSA-65, SLH-DSA-SHA2-128f, Hybrid)\n");
     const snap = { mmrSize: 7n, leafCount: 4n, root: new Uint8Array(32).fill(0xab) };
     for (const alg of [
       SignatureAlgorithm.EcdsaP256Sha256,
       SignatureAlgorithm.Ed25519,
       SignatureAlgorithm.MlDsa65,
       SignatureAlgorithm.SlhDsaSha2_128f,
+      SignatureAlgorithm.HybridEd25519MlDsa65,
     ]) {
-      const signer = NobleLocalSigner.generate(alg);
-      const ss = new SnapshotSigner(signer);
-      const signed = await ss.sign(snap, "selftest@vanaheimr", {
-        attributes: { operator: "alice", host: "cp42" },
-      });
-      const parsed = SignedSnapshot.parse(signed.serialize());
-      const v = SnapshotVerifier.verify(parsed, signer.toVerifier());
-      assert(v.overallValid, `${alg} verify`);
-      const bad = new SignedSnapshot({
-        record: parsed.record,
-        rfc3161Token: parsed.rfc3161Token,
-        localSignatureAlgorithmOid: parsed.localSignatureAlgorithmOid,
-        localSignature: tamper(parsed.localSignature),
-        signerCertificateDer: parsed.signerCertificateDer,
-      });
-      assert(!SnapshotVerifier.verify(bad, signer.toVerifier()).localSignatureValid, `${alg} tamper`);
+      const signer = LocalSignerFactory.generate(alg);
+      try {
+        const ss = new SnapshotSigner(signer);
+        const signed = await ss.sign(snap, "selftest@vanaheimr", {
+          attributes: { operator: "alice", host: "cp42" },
+        });
+        const parsed = SignedSnapshot.parse(signed.serialize());
+        const v = SnapshotVerifier.verify(parsed, signer.toVerifier());
+        assert(v.overallValid, `${alg} verify`);
+        const bad = new SignedSnapshot({
+          record: parsed.record,
+          rfc3161Token: parsed.rfc3161Token,
+          localSignatureAlgorithmOid: parsed.localSignatureAlgorithmOid,
+          localSignature: tamper(parsed.localSignature),
+          signerCertificateDer: parsed.signerCertificateDer,
+        });
+        assert(!SnapshotVerifier.verify(bad, signer.toVerifier()).localSignatureValid, `${alg} tamper`);
+      } finally {
+        signer.close();
+      }
     }
 
     io.stdout.write("[6] ERS encoding roundtrip\n");
@@ -653,7 +1086,14 @@ export async function runSelfTest(io: CliIo = defaultIo): Promise<number> {
       [EvidenceRecord.oidForHashAlg("SHA256")],
     );
     const rt = EvidenceRecord.decode(er.encode());
-    assert(rt.chains.length === 1 && fixedTimeEquals(rt.chains[0].archiveTimeStamps[0].timeStampToken, fakeToken), "ERS roundtrip");
+    assert(
+      rt.chains.length === 1 &&
+        fixedTimeEquals(rt.chains[0].archiveTimeStamps[0].timeStampToken, fakeToken),
+      "ERS roundtrip",
+    );
+
+    // Keep NobleLocalSigner reference valid if needed
+    void NobleLocalSigner;
 
     io.stdout.write("\nAll tests passed.\n");
     return 0;

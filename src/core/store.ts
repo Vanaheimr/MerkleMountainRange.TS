@@ -6,6 +6,14 @@ export class InvalidDataError extends Error {
   }
 }
 
+/** Error thrown when an operation or security check is not supported in this runtime. */
+export class NotSupportedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NotSupportedError";
+  }
+}
+
 /**
  * Append-only storage for MMR node hashes, indexed by 1-based position.
  * No gaps are allowed; the MMR is dense in position space.

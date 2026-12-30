@@ -6,4 +6,5 @@ artifacts/
 *.bin
 *.snap
 *.tslog
+*.tgz
 .DS_Store

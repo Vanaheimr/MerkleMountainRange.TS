@@ -4,9 +4,15 @@
  * SecureLog / RotatingSecureLog / AsyncSecureLog, and PEM/snapshot/ERS file helpers.
  */
 
+export { PACKAGE_NAME, PACKAGE_VERSION, TOOL_VERSION } from "./version.js";
 export { MmrPosition } from "./core/mmrPosition.js";
 export { fixedTimeEquals, type MmrHasher, Sha256MmrHasher } from "./core/hasher.js";
-export { InMemoryMmrStore, InvalidDataError, type MmrStore } from "./core/store.js";
+export {
+  InMemoryMmrStore,
+  InvalidDataError,
+  type MmrStore,
+  NotSupportedError,
+} from "./core/store.js";
 export type {
   AppendOptions,
   AppendResult,
@@ -21,6 +27,7 @@ export { FileMmrStore } from "./node/fileMmrStore.js";
 export { type Logger, ReplayProtectionStore } from "./core/replayProtectionStore.js";
 export { type LogEntry, SecureLog, type SecureLogOpenOptions } from "./core/secureLog.js";
 export {
+  type ChainVerificationResult,
   type RotatingAppendResult,
   RotatingSecureLog,
   type RotatingSecureLogOpenOptions,
@@ -30,10 +37,12 @@ export {
 export { AsyncSecureLog, type AsyncSecureLogOptions } from "./async/asyncSecureLog.js";
 
 export {
+  getHybridComponents,
   type HashAlgorithmName,
   HashAlgorithmOids,
   hashAlgForOid,
   hashData,
+  isHybrid,
   oidForHashAlg,
   parseHashName,
   PqcBackend,
@@ -42,10 +51,15 @@ export {
   tryMapHashOid,
 } from "./signing/signatureAlgorithm.js";
 export {
+  buildHybridPreImage,
+  HybridLocalSigner,
+  HybridLocalVerifier,
   type LocalSigner,
   type LocalVerifier,
   NobleLocalSigner,
   NobleLocalVerifier,
+  type SoftwareLocalSigner,
+  type SoftwareLocalVerifier,
 } from "./signing/localSigner.js";
 export {
   buildNodeStandardAttributes,
@@ -60,14 +74,17 @@ export {
   writeSignedSnapshotFile,
 } from "./node/io.js";
 export {
+  OID_EKU_TIMESTAMPING,
   type ParsedX509Certificate,
   parseX509Certificate,
+  type ValidateChainOptions,
   validateCertificateChain,
   verifySignatureWithSpki,
 } from "./signing/x509.js";
 export { compareOrdinal, SnapshotRecord } from "./signing/snapshotRecord.js";
 export { SignedSnapshot } from "./signing/signedSnapshot.js";
 export {
+  DEFAULT_MAX_TSA_RESPONSE_BYTES,
   Rfc3161TimestampClient,
   type TsaTokenInfo,
   type TsaVerifyResult,

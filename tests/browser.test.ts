@@ -36,6 +36,22 @@ describe("Browser-safe entrypoint (src/browser.ts & dist/browser/index.js)", () 
     expect(ver.localSignatureValid).toBe(true);
     expect(parsed.record.attributes?.operator).toBe("web-user");
     mmr.close();
+
+    // Hybrid sign/verify via browser entrypoint
+    expect(browserApi.isHybrid(browserApi.SignatureAlgorithm.HybridEd25519MlDsa65)).toBe(true);
+    const hybridSigner = browserApi.LocalSignerFactory.generate(
+      browserApi.SignatureAlgorithm.HybridEd25519MlDsa65,
+    );
+    expect(hybridSigner).toBeInstanceOf(browserApi.HybridLocalSigner);
+    const hPriv = hybridSigner.exportPrivateKeyPem();
+    const hPub = hybridSigner.exportPublicKeyPem();
+    const hSigner2 = browserApi.LocalSignerFactory.fromPkcs8Pem(hPriv);
+    const hVerifier2 = browserApi.LocalVerifierFactory.fromSpkiPem(hPub);
+    expect(hVerifier2).toBeInstanceOf(browserApi.HybridLocalVerifier);
+    const hMsg = enc.encode("browser-hybrid-test");
+    expect(hVerifier2.verify(hMsg, hSigner2.sign(hMsg))).toBe(true);
+    hybridSigner.close();
+    hSigner2.close();
   });
 
   it("built dist/browser/index.js contains zero node: imports or Buffer references", () => {

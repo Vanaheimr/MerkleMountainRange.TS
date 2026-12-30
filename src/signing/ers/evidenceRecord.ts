@@ -1,6 +1,6 @@
 import type { ParsedX509Certificate } from "../x509.js";
 import { fixedTimeEquals } from "../../core/hasher.js";
-import { InvalidDataError } from "../../core/store.js";
+import { InvalidDataError, NotSupportedError } from "../../core/store.js";
 import {
   compareBytes,
   concatBytes,
@@ -14,6 +14,7 @@ import {
   parseDer,
   TAG_INTEGER,
   TAG_OCTET_STRING,
+  TAG_OID,
   TAG_SEQUENCE,
   type DerNode,
 } from "../asn1.js";
@@ -82,6 +83,14 @@ export class EvidenceRecord {
     for (let i = 0; i < chains.length; i++) {
       if (chains[i].archiveTimeStamps.length === 0) {
         throw new Error(`Evidence record chain ${i} must contain at least one ATS.`);
+      }
+      const chainOid = digestAlgorithmOids[i];
+      for (const ats of chains[i].archiveTimeStamps) {
+        if (ats.digestAlgorithmOid && ats.digestAlgorithmOid !== chainOid) {
+          throw new InvalidDataError(
+            `ArchiveTimeStamp digestAlgorithm OID (${ats.digestAlgorithmOid}) does not match chain ${i} OID (${chainOid}).`,
+          );
+        }
       }
     }
 
@@ -201,20 +210,39 @@ export class EvidenceRecord {
     originalData: Uint8Array,
     options: ErsVerifyOptions = {},
   ): { valid: boolean; details: ErsVerificationDetail[] } {
+    if (options.checkRevocation) {
+      throw new NotSupportedError(
+        "Certificate revocation checking (CRL/OCSP) is not supported in pure TypeScript.",
+      );
+    }
+
     const details: ErsVerificationDetail[] = [];
     let prevTimestamp: Date | null = null;
     let prevSignerNotAfter: Date | null = null;
 
     for (let i = 0; i < this.chains.length; i++) {
       const chain = this.chains[i];
-      const chainHashAlg = hashAlgForOid(this.digestAlgorithmOids[i]);
+      const chainOid = this.digestAlgorithmOids[i];
+      const chainHashAlg = hashAlgForOid(chainOid);
 
       for (let j = 0; j < chain.archiveTimeStamps.length; j++) {
         const ats = chain.archiveTimeStamps[j];
         const atsWarnings: string[] = [];
-        const atsHashAlg = ats.digestAlgorithmOid
-          ? hashAlgForOid(ats.digestAlgorithmOid)
-          : chainHashAlg;
+
+        if (ats.digestAlgorithmOid && ats.digestAlgorithmOid !== chainOid) {
+          atsWarnings.push(
+            `ATS digestAlgorithm OID (${ats.digestAlgorithmOid}) does not match chain ${i} digestAlgorithm OID (${chainOid}).`,
+          );
+          details.push({
+            chainIndex: i,
+            atsIndex: j,
+            timestamp: null,
+            valid: false,
+            warnings: atsWarnings,
+          });
+          return { valid: false, details };
+        }
+        const atsHashAlg = chainHashAlg;
 
         let expectedRootHash: Uint8Array = new Uint8Array(0);
         let treeValid: boolean;
@@ -283,11 +311,18 @@ export class EvidenceRecord {
           ok = false;
         }
 
-        if (ok && ts && prevSignerNotAfter && ts.getTime() > prevSignerNotAfter.getTime()) {
-          atsWarnings.push(
-            `Renewal timestamp ${ts.toISOString()} is after expiration of previous TSA certificate (${prevSignerNotAfter.toISOString()}).`,
-          );
-          ok = false;
+        if (ok && (i > 0 || j > 0)) {
+          if (!prevSignerNotAfter) {
+            atsWarnings.push(
+              "Cannot verify renewal-before-expiry: previous TSA signer certificate expiry is missing.",
+            );
+            ok = false;
+          } else if (ts && ts.getTime() > prevSignerNotAfter.getTime()) {
+            atsWarnings.push(
+              `Renewal timestamp ${ts.toISOString()} is after expiration of previous TSA certificate (${prevSignerNotAfter.toISOString()}).`,
+            );
+            ok = false;
+          }
         }
 
         details.push({
@@ -328,119 +363,156 @@ export class EvidenceRecord {
   }
 
   static decode(der: Uint8Array): EvidenceRecord {
-    const seq = parseDer(der);
-    if (seq.tag !== TAG_SEQUENCE) {
-      throw new InvalidDataError("EvidenceRecord is not a SEQUENCE.");
-    }
-    const items = seq.children();
-    if (items.length < 3) {
-      throw new InvalidDataError("EvidenceRecord SEQUENCE too short.");
-    }
-    if (items[0].tag !== TAG_INTEGER) {
-      throw new InvalidDataError("EvidenceRecord missing version INTEGER.");
-    }
-    const version = decodeIntegerBigInt(items[0].content);
-    if (version !== 1n) {
-      throw new InvalidDataError(`Unsupported EvidenceRecord version ${version}.`);
-    }
-
-    if (items[1].tag !== TAG_SEQUENCE) {
-      throw new InvalidDataError("EvidenceRecord missing digestAlgorithms SEQUENCE.");
-    }
-    const topLevelOids: string[] = [];
-    for (const algNode of items[1].children()) {
-      const algParts = algNode.children();
-      topLevelOids.push(decodeOid(algParts[0].content));
-    }
-
-    // Final untagged element is archiveTimeStampSequence; skip optional [0]/[1] tags
-    let atsSeqNode: DerNode | null = null;
-    for (let idx = 2; idx < items.length; idx++) {
-      if (items[idx].tagClass === 2) continue;
-      atsSeqNode = items[idx];
-      break;
-    }
-    if (!atsSeqNode || atsSeqNode.tag !== TAG_SEQUENCE) {
-      throw new InvalidDataError("Missing archiveTimeStampSequence.");
-    }
-    const chainNodes = atsSeqNode.children();
-    if (chainNodes.length === 0) {
-      throw new InvalidDataError("archiveTimeStampSequence must not be empty.");
-    }
-
-    const chains: ArchiveTimeStampChain[] = [];
-    const chainDigestOids: string[] = [];
-
-    for (let cIdx = 0; cIdx < chainNodes.length; cIdx++) {
-      const chainSeq = chainNodes[cIdx];
-      if (chainSeq.tag !== TAG_SEQUENCE) {
-        throw new InvalidDataError("ArchiveTimeStampChain is not a SEQUENCE.");
+    try {
+      const seq = parseDer(der);
+      if (seq.tag !== TAG_SEQUENCE) {
+        throw new InvalidDataError("EvidenceRecord is not a SEQUENCE.");
       }
-      const atsNodes = chainSeq.children();
-      if (atsNodes.length === 0) {
-        throw new InvalidDataError("ArchiveTimeStampChain must not be empty.");
+      const items = seq.children();
+      if (items.length < 3) {
+        throw new InvalidDataError("EvidenceRecord SEQUENCE too short.");
+      }
+      if (items[0].tag !== TAG_INTEGER) {
+        throw new InvalidDataError("EvidenceRecord missing version INTEGER.");
+      }
+      const version = decodeIntegerBigInt(items[0].content);
+      if (version !== 1n) {
+        throw new InvalidDataError(`Unsupported EvidenceRecord version ${version}.`);
       }
 
-      const atsList: ArchiveTimeStamp[] = [];
-      let chainOid: string | null = null;
-
-      for (const atsNode of atsNodes) {
-        if (atsNode.tag !== TAG_SEQUENCE) {
-          throw new InvalidDataError("ArchiveTimeStamp is not a SEQUENCE.");
+      if (items[1].tag !== TAG_SEQUENCE) {
+        throw new InvalidDataError("EvidenceRecord missing digestAlgorithms SEQUENCE.");
+      }
+      const topLevelOids: string[] = [];
+      for (const algNode of items[1].children()) {
+        if (algNode.tag !== TAG_SEQUENCE) {
+          throw new InvalidDataError("EvidenceRecord digestAlgorithm is not a SEQUENCE.");
         }
-        let atsDigestOid: string | null = null;
-        let reducedTree: Uint8Array[][] | null = null;
-        let tstDer: Uint8Array | null = null;
+        const algParts = algNode.children();
+        if (algParts.length === 0 || algParts[0].tag !== TAG_OID) {
+          throw new InvalidDataError("EvidenceRecord digestAlgorithm missing OID.");
+        }
+        topLevelOids.push(decodeOid(algParts[0].content));
+      }
 
-        for (const field of atsNode.children()) {
-          if (field.tagClass === 2) {
-            if (field.tagNumber === 0) {
-              // [0] IMPLICIT AlgorithmIdentifier
-              const algParts = field.children();
-              atsDigestOid = decodeOid(algParts[0].content);
-            } else if (field.tagNumber === 1) {
-              // [1] IMPLICIT Attributes (ignored)
-            } else if (field.tagNumber === 2) {
-              // [2] IMPLICIT SEQUENCE OF PartialHashtree
-              reducedTree = decodeReducedHashtree(field);
+      // Final untagged element is archiveTimeStampSequence; skip optional [0]/[1] tags
+      let atsSeqNode: DerNode | null = null;
+      let atsSeqIndex = -1;
+      for (let idx = 2; idx < items.length; idx++) {
+        if (items[idx].tagClass === 2 && (items[idx].tagNumber === 0 || items[idx].tagNumber === 1)) {
+          continue;
+        }
+        atsSeqNode = items[idx];
+        atsSeqIndex = idx;
+        break;
+      }
+      if (!atsSeqNode || atsSeqNode.tag !== TAG_SEQUENCE) {
+        throw new InvalidDataError("Missing archiveTimeStampSequence.");
+      }
+      if (atsSeqIndex !== items.length - 1) {
+        throw new InvalidDataError("Unexpected trailing elements in EvidenceRecord SEQUENCE.");
+      }
+      const chainNodes = atsSeqNode.children();
+      if (chainNodes.length === 0) {
+        throw new InvalidDataError("archiveTimeStampSequence must not be empty.");
+      }
+
+      const chains: ArchiveTimeStampChain[] = [];
+      const chainDigestOids: string[] = [];
+
+      for (let cIdx = 0; cIdx < chainNodes.length; cIdx++) {
+        const chainSeq = chainNodes[cIdx];
+        if (chainSeq.tag !== TAG_SEQUENCE) {
+          throw new InvalidDataError("ArchiveTimeStampChain is not a SEQUENCE.");
+        }
+        const atsNodes = chainSeq.children();
+        if (atsNodes.length === 0) {
+          throw new InvalidDataError("ArchiveTimeStampChain must not be empty.");
+        }
+
+        const atsList: ArchiveTimeStamp[] = [];
+        let chainOid: string | null = null;
+
+        for (const atsNode of atsNodes) {
+          if (atsNode.tag !== TAG_SEQUENCE) {
+            throw new InvalidDataError("ArchiveTimeStamp is not a SEQUENCE.");
+          }
+          let atsDigestOid: string | null = null;
+          let reducedTree: Uint8Array[][] | null = null;
+          let tstDer: Uint8Array | null = null;
+
+          const atsFields = atsNode.children();
+          for (let fIdx = 0; fIdx < atsFields.length; fIdx++) {
+            const field = atsFields[fIdx];
+            if (field.tagClass === 2) {
+              if (tstDer !== null) {
+                throw new InvalidDataError("Unexpected field after ArchiveTimeStamp timeStamp.");
+              }
+              if (field.tagNumber === 0) {
+                // [0] IMPLICIT AlgorithmIdentifier
+                const algParts = field.children();
+                if (algParts.length === 0 || algParts[0].tag !== TAG_OID) {
+                  throw new InvalidDataError("Invalid ATS [0] digestAlgorithm.");
+                }
+                atsDigestOid = decodeOid(algParts[0].content);
+              } else if (field.tagNumber === 1) {
+                // [1] IMPLICIT Attributes (ignored)
+              } else if (field.tagNumber === 2) {
+                // [2] IMPLICIT SEQUENCE OF PartialHashtree
+                reducedTree = decodeReducedHashtree(field);
+              } else {
+                throw new InvalidDataError(
+                  `Unexpected context tag [${field.tagNumber}] in ArchiveTimeStamp.`,
+                );
+              }
+              continue;
             }
-            continue;
+            if (fIdx !== atsFields.length - 1) {
+              throw new InvalidDataError("Unexpected trailing fields in ArchiveTimeStamp.");
+            }
+            tstDer = Uint8Array.from(field.raw);
           }
-          tstDer = Uint8Array.from(field.raw);
-          break;
-        }
 
-        if (!tstDer) {
-          throw new InvalidDataError("ATS without timestamp ContentInfo.");
-        }
-
-        let derivedOid = atsDigestOid;
-        if (!derivedOid) {
-          const info = Rfc3161TimestampClient.tryReadTokenInfo(tstDer);
-          if (info?.hashAlgorithmOid) {
-            derivedOid = info.hashAlgorithmOid;
+          if (!tstDer) {
+            throw new InvalidDataError("ATS without timestamp ContentInfo.");
           }
-        }
-        chainOid ??= derivedOid;
 
-        atsList.push({
-          timeStampToken: tstDer,
-          digestAlgorithmOid: atsDigestOid,
-          reducedHashtree: reducedTree,
-        });
+          let derivedOid = atsDigestOid;
+          if (!derivedOid) {
+            const info = Rfc3161TimestampClient.tryReadTokenInfo(tstDer);
+            if (info?.hashAlgorithmOid) {
+              derivedOid = info.hashAlgorithmOid;
+            }
+          }
+          if (chainOid && derivedOid && derivedOid !== chainOid) {
+            throw new InvalidDataError(
+              `Inconsistent digestAlgorithm OID within chain ${cIdx}: expected ${chainOid}, got ${derivedOid}.`,
+            );
+          }
+          chainOid ??= derivedOid;
+
+          atsList.push({
+            timeStampToken: tstDer,
+            digestAlgorithmOid: atsDigestOid,
+            reducedHashtree: reducedTree,
+          });
+        }
+
+        if (!chainOid) {
+          if (cIdx < topLevelOids.length) chainOid = topLevelOids[cIdx];
+          else if (topLevelOids.length === 1) chainOid = topLevelOids[0];
+          else throw new InvalidDataError(`Cannot determine digestAlgorithm for chain ${cIdx}.`);
+        }
+
+        chains.push({ archiveTimeStamps: atsList });
+        chainDigestOids.push(chainOid);
       }
 
-      if (!chainOid) {
-        if (cIdx < topLevelOids.length) chainOid = topLevelOids[cIdx];
-        else if (topLevelOids.length === 1) chainOid = topLevelOids[0];
-        else throw new InvalidDataError(`Cannot determine digestAlgorithm for chain ${cIdx}.`);
-      }
-
-      chains.push({ archiveTimeStamps: atsList });
-      chainDigestOids.push(chainOid);
+      return new EvidenceRecord(chains, chainDigestOids);
+    } catch (err) {
+      if (err instanceof InvalidDataError) throw err;
+      throw new InvalidDataError(`Malformed EvidenceRecord DER: ${(err as Error).message}`);
     }
-
-    return new EvidenceRecord(chains, chainDigestOids);
   }
 
   static oidForHashAlg = oidForHashAlg;
@@ -528,8 +600,13 @@ function reduceHashTree(
         warnings.push("Data object hash is not present in PartialHashtree[0].");
         return { valid: false, rootHash: new Uint8Array(0) };
       }
-      const sorted = [...partial].sort(compareBytes);
-      current = hashData(concatBytes(sorted), hashAlg);
+      if (partial.length === 1) {
+        // RFC 4998 §4.2: a single-element PartialHashtree[0] passes the hash through without re-hashing
+        current = partial[0];
+      } else {
+        const sorted = [...partial].sort(compareBytes);
+        current = hashData(concatBytes(sorted), hashAlg);
+      }
     } else {
       const combined: Uint8Array[] = [];
       let alreadyIncluded = false;

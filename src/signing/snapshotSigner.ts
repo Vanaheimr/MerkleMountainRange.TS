@@ -1,4 +1,5 @@
 import type { Snapshot } from "../core/proofs.js";
+import { TOOL_VERSION } from "../version.js";
 import { randomBytes } from "./asn1.js";
 import type { LocalSigner } from "./localSigner.js";
 import type { Rfc3161TimestampClient } from "./rfc3161.js";
@@ -75,7 +76,7 @@ export class SnapshotSigner {
     } = {},
   ): Record<string, string> {
     const dict: Record<string, string> = {
-      tool_version: options.customTool ?? "@vanaheimr/mmr 0.1.0",
+      tool_version: options.customTool ?? TOOL_VERSION,
     };
     if (options.host != null) dict.host = options.host;
     if (options.runtime != null) dict.runtime = options.runtime;

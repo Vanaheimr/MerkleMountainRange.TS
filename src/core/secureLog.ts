@@ -13,7 +13,12 @@ import type {
 } from "./proofs.js";
 import { type Logger, ReplayProtectionStore } from "./replayProtectionStore.js";
 import { InvalidDataError } from "./store.js";
-import { FileMmrStore, readExact, writeExact } from "../node/fileMmrStore.js";
+import {
+  FileMmrStore,
+  readExact,
+  toSafeFileOffset,
+  writeExact,
+} from "../node/fileMmrStore.js";
 
 const LOG_MAGIC = Buffer.from("VHRLOG01", "ascii");
 const PREAMBLE_SIZE = 16;
@@ -50,6 +55,7 @@ export class SecureLog {
   private readonly mmr: MerkleMountainRange;
   private readonly timestampSource: () => bigint;
   readonly frameFormat: FrameFormat;
+  readonly readOnly: boolean;
   private readonly firstFrameOffset: number;
   private readonly producersIdxPath: string;
   private readonly maxReplayEntries: number;
@@ -60,6 +66,78 @@ export class SecureLog {
   private readonly pendingReplay: Array<{ opts?: AppendOptions; leafIndex: bigint }> = [];
   private readonly pendingReplayIndex = new Map<string, bigint>();
   private closed = false;
+
+  /**
+   * Opens an existing SecureLog directory strictly read-only (`O_RDONLY`).
+   * Throws ENOENT if the directory or required files do not exist, and NEVER creates or
+   * mutates any files on disk.
+   */
+  static openReadOnly(directory: string, options: SecureLogOpenOptions = {}): SecureLog {
+    const stat = fs.statSync(directory); // throws ENOENT if missing
+    if (!stat.isDirectory()) {
+      const err = new Error(`Not a directory: '${directory}'`) as NodeJS.ErrnoException;
+      err.code = "ENOTDIR";
+      throw err;
+    }
+
+    const actualHasher = options.hasher ?? new Sha256MmrHasher();
+    const store = FileMmrStore.openReadOnly(path.join(directory, "mmr.dat"), actualHasher.hashSize);
+    let logFd = -1;
+    let idxFd = -1;
+    try {
+      logFd = fs.openSync(path.join(directory, "log.dat"), fs.constants.O_RDONLY);
+      idxFd = fs.openSync(path.join(directory, "log.idx"), fs.constants.O_RDONLY);
+
+      const detected = detectFormatReadOnly(logFd, options.frameFormat);
+      const idxBytes = fs.fstatSync(idxFd).size;
+      if (idxBytes % 8 !== 0) {
+        throw new InvalidDataError(
+          `log.idx has unrecovered partial trailing bytes (${idxBytes} bytes); open read-write or run with --recover.`,
+        );
+      }
+      const idxLeafCount = BigInt(idxBytes / 8);
+      const mmrLeafCount = MmrPosition.sizeToLeafCount(store.size);
+      if (idxLeafCount !== mmrLeafCount) {
+        throw new InvalidDataError(
+          `Unrecovered mismatch between log.idx (${idxLeafCount} entries) and mmr.dat (${mmrLeafCount} leaves); open read-write or run with --recover.`,
+        );
+      }
+
+      const logLen = fs.fstatSync(logFd).size;
+      const mmr = new MerkleMountainRange(store, actualHasher);
+      return new SecureLog(
+        logFd,
+        idxFd,
+        logLen,
+        idxBytes,
+        mmr,
+        options.timestampSource,
+        detected.format,
+        detected.firstFrameOffset,
+        path.join(directory, "producers.idx"),
+        options.maxReplayEntries ?? 0,
+        true,
+        options.logger,
+      );
+    } catch (err) {
+      if (logFd >= 0) {
+        try {
+          fs.closeSync(logFd);
+        } catch {
+          // ignore
+        }
+      }
+      if (idxFd >= 0) {
+        try {
+          fs.closeSync(idxFd);
+        } catch {
+          // ignore
+        }
+      }
+      store.close();
+      throw err;
+    }
+  }
 
   static open(directory: string, options: SecureLogOpenOptions = {}): SecureLog {
     const maxReplayEntries = options.maxReplayEntries ?? 0;
@@ -110,16 +188,50 @@ export class SecureLog {
     let logLen = fs.fstatSync(logFd).size;
 
     const offsetBuf = Buffer.allocUnsafe(8);
+    const headerSize = actualFormat.headerSize;
+    const hdrBuf = Buffer.allocUnsafe(headerSize);
+    let expectedLogEnd = firstFrameOffset;
+
     while (consistentCount > 0n) {
-      readExact(idxFd, offsetBuf, Number(consistentCount - 1n) * 8);
-      const lastOffset = Number(offsetBuf.readBigInt64BE(0));
-      if (lastOffset >= firstFrameOffset && lastOffset <= logLen - actualFormat.headerSize) {
-        break;
+      const idxPos = toSafeFileOffset((consistentCount - 1n) * 8n, "log.idx offset");
+      readExact(idxFd, offsetBuf, idxPos);
+      const lastOffsetBig = offsetBuf.readBigInt64BE(0);
+      if (lastOffsetBig < BigInt(firstFrameOffset) || lastOffsetBig > BigInt(logLen - headerSize)) {
+        logger?.warn?.(
+          `SecureLog recovery (${directory}): rolling back uncommitted entry ${consistentCount - 1n} (offset ${lastOffsetBig} beyond log.dat length ${logLen}).`,
+        );
+        consistentCount -= 1n;
+        continue;
       }
-      logger?.warn?.(
-        `SecureLog recovery (${directory}): rolling back uncommitted entry ${consistentCount - 1n} (offset ${lastOffset} beyond log.dat length ${logLen}).`,
-      );
-      consistentCount -= 1n;
+
+      const lastOffset = toSafeFileOffset(lastOffsetBig, "log.dat frame offset");
+      readExact(logFd, hdrBuf, lastOffset);
+      let payloadLength: number;
+      try {
+        payloadLength = actualFormat.decodeHeader(hdrBuf).payloadLength;
+      } catch {
+        logger?.warn?.(
+          `SecureLog recovery (${directory}): rolling back entry ${consistentCount - 1n} with corrupted frame header.`,
+        );
+        consistentCount -= 1n;
+        continue;
+      }
+
+      const frameEndBig = lastOffsetBig + BigInt(headerSize) + BigInt(payloadLength);
+      if (payloadLength < 0 || frameEndBig > BigInt(logLen)) {
+        logger?.warn?.(
+          `SecureLog recovery (${directory}): rolling back truncated entry ${consistentCount - 1n} (frame end ${frameEndBig} exceeds log.dat length ${logLen}).`,
+        );
+        consistentCount -= 1n;
+        continue;
+      }
+
+      expectedLogEnd = toSafeFileOffset(frameEndBig, "log.dat end offset");
+      break;
+    }
+
+    if (consistentCount === 0n) {
+      expectedLogEnd = firstFrameOffset;
     }
 
     const rolledBack = consistentCount < mmrLeafCount || consistentCount < idxLeafCount;
@@ -132,7 +244,7 @@ export class SecureLog {
       store.truncate(targetMmrSize);
     }
 
-    const expectedIdxLen = Number(consistentCount) * 8;
+    const expectedIdxLen = toSafeFileOffset(consistentCount * 8n, "log.idx length");
     if (idxBytes !== expectedIdxLen) {
       logger?.warn?.(
         `SecureLog recovery (${directory}): truncating log.idx from ${idxBytes} to ${expectedIdxLen} bytes.`,
@@ -142,36 +254,13 @@ export class SecureLog {
       idxBytes = expectedIdxLen;
     }
 
-    // Truncate uncommitted trailing bytes in log.dat past last indexed frame
-    if (consistentCount === 0n) {
-      if (logLen > firstFrameOffset) {
-        logger?.warn?.(
-          `SecureLog recovery (${directory}): truncating uncommitted log.dat tail from ${logLen} to ${firstFrameOffset} bytes.`,
-        );
-        fs.ftruncateSync(logFd, firstFrameOffset);
-        fs.fsyncSync(logFd);
-        logLen = firstFrameOffset;
-      }
-    } else {
-      readExact(idxFd, offsetBuf, Number(consistentCount - 1n) * 8);
-      const lastOffset = Number(offsetBuf.readBigInt64BE(0));
-      const headerSize = actualFormat.headerSize;
-      if (lastOffset >= firstFrameOffset && lastOffset <= logLen - headerSize) {
-        const hdr = Buffer.allocUnsafe(headerSize);
-        readExact(logFd, hdr, lastOffset);
-        const { payloadLength } = actualFormat.decodeHeader(hdr);
-        if (payloadLength >= 0) {
-          const expectedLogEnd = lastOffset + headerSize + payloadLength;
-          if (expectedLogEnd < logLen) {
-            logger?.warn?.(
-              `SecureLog recovery (${directory}): truncating uncommitted log.dat tail from ${logLen} to ${expectedLogEnd} bytes.`,
-            );
-            fs.ftruncateSync(logFd, expectedLogEnd);
-            fs.fsyncSync(logFd);
-            logLen = expectedLogEnd;
-          }
-        }
-      }
+    if (logLen > expectedLogEnd) {
+      logger?.warn?.(
+        `SecureLog recovery (${directory}): truncating uncommitted log.dat tail from ${logLen} to ${expectedLogEnd} bytes.`,
+      );
+      fs.ftruncateSync(logFd, expectedLogEnd);
+      fs.fsyncSync(logFd);
+      logLen = expectedLogEnd;
     }
 
     if (rolledBack && fs.existsSync(producersIdxPath)) {
@@ -195,6 +284,7 @@ export class SecureLog {
       firstFrameOffset,
       producersIdxPath,
       maxReplayEntries,
+      false,
       logger,
     );
   }
@@ -210,6 +300,7 @@ export class SecureLog {
     firstFrameOffset: number,
     producersIdxPath: string,
     maxReplayEntries: number,
+    readOnly: boolean,
     logger?: Logger,
   ) {
     this.logFd = logFd;
@@ -221,6 +312,7 @@ export class SecureLog {
     this.firstFrameOffset = firstFrameOffset;
     this.producersIdxPath = producersIdxPath;
     this.maxReplayEntries = maxReplayEntries;
+    this.readOnly = readOnly;
     this.logger = logger;
     this.timestampSource = timestampSource ?? (() => BigInt(Date.now()) * 1000n);
   }
@@ -246,6 +338,7 @@ export class SecureLog {
   }
 
   append(payload: string | Uint8Array, options?: AppendOptions): AppendResult {
+    this.ensureWritable();
     const bytes = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
     const existing = this.tryFindReplayed(options);
     if (existing) return existing;
@@ -257,6 +350,7 @@ export class SecureLog {
   }
 
   appendNoFlush(payload: string | Uint8Array, options?: AppendOptions): AppendResult {
+    this.ensureWritable();
     const bytes = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
     const existing = this.tryFindReplayed(options);
     if (existing) return existing;
@@ -269,6 +363,7 @@ export class SecureLog {
   appendBatch(
     entries: Iterable<Uint8Array | { payload: Uint8Array; options?: AppendOptions }>,
   ): AppendResult[] {
+    this.ensureWritable();
     const results: AppendResult[] = [];
     for (const item of entries) {
       const payload = item instanceof Uint8Array ? item : item.payload;
@@ -287,6 +382,7 @@ export class SecureLog {
   }
 
   flush(): void {
+    this.ensureWritable();
     this.flushInternal();
   }
 
@@ -296,12 +392,17 @@ export class SecureLog {
     }
 
     const offsetBuf = Buffer.allocUnsafe(8);
-    readExact(this.idxFd, offsetBuf, Number(index) * 8);
+    readExact(this.idxFd, offsetBuf, toSafeFileOffset(index * 8n, "log.idx offset"));
     const offsetBig = offsetBuf.readBigInt64BE(0);
-    const offset = Number(offsetBig);
+    if (offsetBig < BigInt(this.firstFrameOffset)) {
+      throw new InvalidDataError(
+        `Invalid frame offset ${offsetBig} for entry ${index} (firstFrameOffset ${this.firstFrameOffset}).`,
+      );
+    }
+    const offset = toSafeFileOffset(offsetBig, "log.dat frame offset");
 
     const headerSize = this.frameFormat.headerSize;
-    if (offset < this.firstFrameOffset || offset > this.logLen - headerSize) {
+    if (offset > this.logLen - headerSize) {
       throw new InvalidDataError(
         `Invalid frame offset ${offset} for entry ${index} (log length ${this.logLen}).`,
       );
@@ -344,7 +445,11 @@ export class SecureLog {
 
     const headerSize = this.frameFormat.headerSize;
     const frame = new Uint8Array(headerSize + entry.payload.length);
-    this.frameFormat.encodeHeader(frame.subarray(0, headerSize), entry.timestamp, entry.payload.length);
+    this.frameFormat.encodeHeader(
+      frame.subarray(0, headerSize),
+      entry.timestamp,
+      entry.payload.length,
+    );
     frame.set(entry.payload, headerSize);
 
     const pos = MmrPosition.leafIndexToPosition(index);
@@ -380,6 +485,11 @@ export class SecureLog {
     this.mmr.close();
     fs.closeSync(this.logFd);
     fs.closeSync(this.idxFd);
+  }
+
+  private ensureWritable(): void {
+    if (this.closed) throw new Error("SecureLog is closed.");
+    if (this.readOnly) throw new Error("SecureLog is opened read-only.");
   }
 
   private trackPendingReplay(options: AppendOptions | undefined, leafIndex: bigint): void {
@@ -466,6 +576,7 @@ export class SecureLog {
     fs.fsyncSync(this.idxFd);
     this.mmr.flush();
 
+    let wroteReplay = false;
     while (this.pendingReplay.length > 0) {
       const item = this.pendingReplay.shift()!;
       if (item.opts?.producerId != null) {
@@ -476,11 +587,62 @@ export class SecureLog {
             this.logger,
           );
         }
-        this.replay.add(item.opts.producerId, item.opts.producerSequence ?? 0n, item.leafIndex);
+        if (
+          this.replay.addNoFlush(
+            item.opts.producerId,
+            item.opts.producerSequence ?? 0n,
+            item.leafIndex,
+          )
+        ) {
+          wroteReplay = true;
+        }
       }
+    }
+    if (wroteReplay && this.replay) {
+      this.replay.flush();
     }
     this.pendingReplayIndex.clear();
   }
+}
+
+function isPartialPreamble(peek: Buffer, len: number): boolean {
+  if (len <= 0 || len >= PREAMBLE_SIZE) return false;
+  const checkLen = Math.min(len, LOG_MAGIC.length);
+  return peek.subarray(0, checkLen).equals(LOG_MAGIC.subarray(0, checkLen));
+}
+
+function detectFormatReadOnly(
+  logFd: number,
+  requestedFormat?: FrameFormat,
+): { format: FrameFormat; firstFrameOffset: number } {
+  const len = fs.fstatSync(logFd).size;
+  if (len === 0) {
+    return { format: requestedFormat ?? FrameFormat.default, firstFrameOffset: 0 };
+  }
+
+  const peek = Buffer.alloc(PREAMBLE_SIZE);
+  const read = fs.readSync(logFd, peek, 0, Math.min(PREAMBLE_SIZE, len), 0);
+  if (read >= PREAMBLE_SIZE && peek.subarray(0, 8).equals(LOG_MAGIC)) {
+    const formatId = peek[8];
+    const fileFormat = FrameFormat.byId(formatId);
+    if (requestedFormat && requestedFormat.formatId !== formatId) {
+      throw new Error(
+        `Requested frame format ${requestedFormat.name} (id ${requestedFormat.formatId}) does not match file's format id ${formatId}.`,
+      );
+    }
+    return { format: fileFormat, firstFrameOffset: PREAMBLE_SIZE };
+  }
+
+  if (isPartialPreamble(peek, read)) {
+    throw new InvalidDataError("Truncated VHRLOG01 preamble in log.dat.");
+  }
+
+  if (requestedFormat && requestedFormat.formatId !== DefaultFrameFormat.ID) {
+    throw new Error(
+      "Legacy log.dat without preamble detected; only DefaultFrameFormat is supported here.",
+    );
+  }
+  return { format: FrameFormat.default, firstFrameOffset: 0 };
 }
 
 function initOrDetectFormat(
@@ -500,7 +662,7 @@ function initOrDetectFormat(
 
   const peek = Buffer.alloc(PREAMBLE_SIZE);
   const read = fs.readSync(logFd, peek, 0, Math.min(PREAMBLE_SIZE, len), 0);
-  if (read >= 8 && peek.subarray(0, 8).equals(LOG_MAGIC)) {
+  if (read >= PREAMBLE_SIZE && peek.subarray(0, 8).equals(LOG_MAGIC)) {
     const formatId = peek[8];
     const fileFormat = FrameFormat.byId(formatId);
     if (requestedFormat && requestedFormat.formatId !== formatId) {
@@ -509,6 +671,18 @@ function initOrDetectFormat(
       );
     }
     return { format: fileFormat, firstFrameOffset: PREAMBLE_SIZE };
+  }
+
+  if (isPartialPreamble(peek, read)) {
+    // Recover partial preamble written before crash (no frame could have been committed)
+    const fmt = requestedFormat ?? FrameFormat.default;
+    const preamble = Buffer.alloc(PREAMBLE_SIZE);
+    LOG_MAGIC.copy(preamble, 0);
+    preamble[8] = fmt.formatId;
+    fs.ftruncateSync(logFd, 0);
+    writeExact(logFd, preamble, 0);
+    fs.fsyncSync(logFd);
+    return { format: fmt, firstFrameOffset: PREAMBLE_SIZE };
   }
 
   if (requestedFormat && requestedFormat.formatId !== DefaultFrameFormat.ID) {

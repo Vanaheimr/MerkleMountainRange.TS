@@ -10,6 +10,8 @@ import {
 } from "../src/index.js";
 import {
   asciiEncode,
+  decodeGeneralizedTime,
+  decodeOid,
   derAlgorithmIdentifier,
   derBitString,
   derBoolean,
@@ -21,7 +23,9 @@ import {
   derSet,
   derWrap,
   encodePem,
+  parseDer,
   parsePemBlocks,
+  TAG_BIT_STRING,
   TAG_GENERALIZED_TIME,
   TAG_UTC_TIME,
   TAG_UTF8_STRING,
@@ -59,18 +63,46 @@ function issueCert(params: {
   notBefore: Date;
   notAfter: Date;
   isCa?: boolean;
+  pathLenConstraint?: number;
+  keyUsageByte?: number;
+  unknownCriticalOid?: string;
   ski?: Uint8Array;
   useUtcTime?: boolean;
 }): Uint8Array {
   const encodeTime = params.useUtcTime ? encodeUtcTime : encodeGenTime;
   const sigAlg = derAlgorithmIdentifier(params.issuerSigner.algorithmOid, false);
+  const bcFields: Uint8Array[] = [];
+  if (params.isCa) {
+    bcFields.push(derBoolean(true));
+    if (params.pathLenConstraint !== undefined) {
+      bcFields.push(derInteger(params.pathLenConstraint));
+    }
+  }
   const exts: Uint8Array[] = [
     derSequence([
       derOid("2.5.29.19"),
       derBoolean(true),
-      derOctetString(derSequence(params.isCa ? [derBoolean(true)] : [])),
+      derOctetString(derSequence(bcFields)),
     ]),
   ];
+  if (params.keyUsageByte !== undefined) {
+    exts.push(
+      derSequence([
+        derOid("2.5.29.15"),
+        derBoolean(true),
+        derOctetString(derWrap(TAG_BIT_STRING, new Uint8Array([0, params.keyUsageByte]))),
+      ]),
+    );
+  }
+  if (params.unknownCriticalOid) {
+    exts.push(
+      derSequence([
+        derOid(params.unknownCriticalOid),
+        derBoolean(true),
+        derOctetString(new Uint8Array([0x05, 0x00])),
+      ]),
+    );
+  }
   if (params.ski) {
     exts.push(derSequence([derOid("2.5.29.14"), derOctetString(derOctetString(params.ski))]));
   }
@@ -287,5 +319,162 @@ describe("Pure-TS X.509, Chain Validation & RSA/PQC SPKI Verification", () => {
     expect(blocks[0].der).toEqual(new Uint8Array([1, 2, 3]));
     expect(blocks[1].type).toBe("PUBLIC KEY");
     expect(blocks[1].der).toEqual(new Uint8Array([4, 5, 6, 7]));
+  });
+
+  it("validates 3-tier Root -> Intermediate -> Leaf chain and enforces pathLenConstraint, KeyUsage, and critical extensions", () => {
+    const now = new Date("2026-06-15T12:00:00Z");
+    const rootSigner = NobleLocalSigner.generate(SignatureAlgorithm.EcdsaP384Sha384);
+    const interSigner = NobleLocalSigner.generate(SignatureAlgorithm.EcdsaP256Sha256);
+    const leafSigner = NobleLocalSigner.generate(SignatureAlgorithm.Ed25519);
+
+    const rootOk = parseX509Certificate(
+      issueCert({
+        subjectCn: "Root CA",
+        issuerCn: "Root CA",
+        subjectSpkiDer: rootSigner.exportPublicKeyDer(),
+        issuerSigner: rootSigner,
+        notBefore: new Date("2025-01-01T00:00:00Z"),
+        notAfter: new Date("2030-01-01T00:00:00Z"),
+        isCa: true,
+        pathLenConstraint: 1,
+        keyUsageByte: 0x04, // keyCertSign
+      }),
+    );
+
+    const rootPathLen0 = parseX509Certificate(
+      issueCert({
+        subjectCn: "Root CA",
+        issuerCn: "Root CA",
+        subjectSpkiDer: rootSigner.exportPublicKeyDer(),
+        issuerSigner: rootSigner,
+        notBefore: new Date("2025-01-01T00:00:00Z"),
+        notAfter: new Date("2030-01-01T00:00:00Z"),
+        isCa: true,
+        pathLenConstraint: 0,
+        keyUsageByte: 0x04,
+      }),
+    );
+
+    const interCert = parseX509Certificate(
+      issueCert({
+        subjectCn: "Intermediate CA",
+        issuerCn: "Root CA",
+        subjectSpkiDer: interSigner.exportPublicKeyDer(),
+        issuerSigner: rootSigner,
+        notBefore: new Date("2025-06-01T00:00:00Z"),
+        notAfter: new Date("2029-01-01T00:00:00Z"),
+        isCa: true,
+        pathLenConstraint: 0,
+        keyUsageByte: 0x04,
+      }),
+    );
+
+    const leafCert = parseX509Certificate(
+      issueCert({
+        subjectCn: "Leaf Signer",
+        issuerCn: "Intermediate CA",
+        subjectSpkiDer: leafSigner.exportPublicKeyDer(),
+        issuerSigner: interSigner,
+        notBefore: new Date("2026-01-01T00:00:00Z"),
+        notAfter: new Date("2027-01-01T00:00:00Z"),
+        isCa: false,
+        keyUsageByte: 0x80, // digitalSignature
+      }),
+    );
+
+    // 3-tier chain passes with pathLenConstraint: 1 on Root and 0 on Intermediate
+    expect(validateCertificateChain(leafCert, now, [rootOk], [interCert])).toBe(true);
+
+    // pathLenConstraint: 0 on Root rejects Intermediate -> Leaf!
+    const plWarnings: string[] = [];
+    expect(validateCertificateChain(leafCert, now, [rootPathLen0], [interCert], plWarnings)).toBe(
+      false,
+    );
+    expect(plWarnings.some((w) => w.includes("pathLenConstraint"))).toBe(true);
+
+    // Unknown critical extension on Leaf -> rejected
+    const badCritLeaf = parseX509Certificate(
+      issueCert({
+        subjectCn: "Bad Crit Leaf",
+        issuerCn: "Intermediate CA",
+        subjectSpkiDer: leafSigner.exportPublicKeyDer(),
+        issuerSigner: interSigner,
+        notBefore: new Date("2026-01-01T00:00:00Z"),
+        notAfter: new Date("2027-01-01T00:00:00Z"),
+        isCa: false,
+        unknownCriticalOid: "1.3.6.1.4.1.62850.99.99",
+      }),
+    );
+    const critWarnings: string[] = [];
+    expect(validateCertificateChain(badCritLeaf, now, [rootOk], [interCert], critWarnings)).toBe(
+      false,
+    );
+    expect(critWarnings.some((w) => w.includes("unrecognized critical extension"))).toBe(true);
+
+    // Leaf KeyUsage without digitalSignature -> rejected
+    const badKuLeaf = parseX509Certificate(
+      issueCert({
+        subjectCn: "Bad KU Leaf",
+        issuerCn: "Intermediate CA",
+        subjectSpkiDer: leafSigner.exportPublicKeyDer(),
+        issuerSigner: interSigner,
+        notBefore: new Date("2026-01-01T00:00:00Z"),
+        notAfter: new Date("2027-01-01T00:00:00Z"),
+        isCa: false,
+        keyUsageByte: 0x04, // keyCertSign only, missing digitalSignature!
+      }),
+    );
+    expect(validateCertificateChain(badKuLeaf, now, [rootOk], [interCert])).toBe(false);
+  });
+
+  it("verifies RSA-PSS with SHA-384 via parsed RSASSA-PSS-params and rejects weak 1024-bit RSA", () => {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const spkiDer = new Uint8Array(publicKey.export({ type: "spki", format: "der" }));
+    const msg = utf8Encode("rsa-pss-sha384-params-test");
+    const sig = new Uint8Array(
+      crypto.sign("sha384", msg, {
+        key: privateKey,
+        padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+        saltLength: 48,
+      }),
+    );
+
+    const sha384AlgId = derAlgorithmIdentifier("2.16.840.1.101.3.4.2.2", true);
+    const mgf1Sha384 = derSequence([derOid("1.2.840.113549.1.1.8"), sha384AlgId]);
+    const pssParams = derSequence([
+      derContextTag(0, true, sha384AlgId),
+      derContextTag(1, true, mgf1Sha384),
+      derContextTag(2, true, derInteger(48)),
+    ]);
+
+    expect(
+      verifySignatureWithSpki(spkiDer, "1.2.840.113549.1.1.10", null, msg, sig, pssParams),
+    ).toBe(true);
+
+    // Wrong saltLength in params -> rejected
+    const badSaltParams = derSequence([
+      derContextTag(0, true, sha384AlgId),
+      derContextTag(1, true, mgf1Sha384),
+      derContextTag(2, true, derInteger(32)),
+    ]);
+    expect(
+      verifySignatureWithSpki(spkiDer, "1.2.840.113549.1.1.10", null, msg, sig, badSaltParams),
+    ).toBe(false);
+
+    // Weak 1024-bit RSA modulus -> rejected
+    const weak = crypto.generateKeyPairSync("rsa", { modulusLength: 1024 });
+    const weakSpki = new Uint8Array(weak.publicKey.export({ type: "spki", format: "der" }));
+    const weakSig = new Uint8Array(crypto.sign("sha256", msg, weak.privateKey));
+    expect(verifySignatureWithSpki(weakSpki, "1.2.840.113549.1.1.11", null, msg, weakSig)).toBe(
+      false,
+    );
+  });
+
+  it("handles ASN.1 OID 2.x (x >= 48) multi-byte subidentifiers and rejects invalid calendar dates", () => {
+    const encoded = derOid("2.999.1.42");
+    expect(decodeOid(parseDer(encoded).content)).toBe("2.999.1.42");
+
+    expect(() => decodeGeneralizedTime(asciiEncode("20260230120000Z"))).toThrow(InvalidDataError);
+    expect(() => decodeGeneralizedTime(asciiEncode("20261301000000Z"))).toThrow(InvalidDataError);
   });
 });

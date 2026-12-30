@@ -1,3 +1,5 @@
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { slh_dsa_sha2_128f } from "@noble/post-quantum/slh-dsa.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -248,12 +250,10 @@ describe("SnapshotSigner & SnapshotVerifier", () => {
       new Date(now - 2 * day),
     );
 
-    const signerWithExpiredCert = new NobleLocalSigner({
-      algorithm: baseSigner.algorithm,
-      secretKeyBytes: baseSigner.secretKeyBytes,
-      publicKeyBytes: baseSigner.publicKeyBytes,
-      certificateDer: expiredCertDer,
-    });
+    const signerWithExpiredCert = NobleLocalSigner.fromPkcs8Der(
+      baseSigner.exportPrivateKeyDer(),
+      { certificateDer: expiredCertDer },
+    );
 
     const snap = { mmrSize: 1n, leafCount: 1n, root: new Uint8Array(32).fill(4) };
     const signed = await new SnapshotSigner(signerWithExpiredCert).sign(snap, "expired-node");
@@ -274,11 +274,18 @@ describe("SnapshotSigner & SnapshotVerifier", () => {
   });
 
   it("loads both expanded-key and seed-only ML-DSA PKCS#8 encodings", () => {
-    const signer = NobleLocalSigner.generate(SignatureAlgorithm.MlDsa65);
+    const seed = new Uint8Array(32).fill(0x5a);
+    const kp = ml_dsa65.keygen(seed);
+    const signer = new NobleLocalSigner({
+      algorithm: SignatureAlgorithm.MlDsa65,
+      secretKeyBytes: kp.secretKey,
+      publicKeyBytes: kp.publicKey,
+      mlDsaSeed: seed,
+    });
     const expandedOnly = new NobleLocalSigner({
-      algorithm: signer.algorithm,
-      secretKeyBytes: signer.secretKeyBytes,
-      publicKeyBytes: signer.publicKeyBytes,
+      algorithm: SignatureAlgorithm.MlDsa65,
+      secretKeyBytes: kp.secretKey,
+      publicKeyBytes: kp.publicKey,
       mlDsaSeed: null,
     });
     const expandedDer = expandedOnly.exportPrivateKeyDer();
@@ -293,12 +300,17 @@ describe("SnapshotSigner & SnapshotVerifier", () => {
   });
 
   it("loads both raw (RFC 9909) and OCTET-STRING-wrapped SLH-DSA PKCS#8 encodings", () => {
-    const signer = NobleLocalSigner.generate(SignatureAlgorithm.SlhDsaSha2_128f);
+    const kp = slh_dsa_sha2_128f.keygen();
+    const signer = new NobleLocalSigner({
+      algorithm: SignatureAlgorithm.SlhDsaSha2_128f,
+      secretKeyBytes: kp.secretKey,
+      publicKeyBytes: kp.publicKey,
+    });
     const rawDer = signer.exportPrivateKeyDer();
     const wrappedDer = derSequence([
       derInteger(0),
       derAlgorithmIdentifier(signer.algorithmOid, false),
-      derOctetString(derOctetString(signer.secretKeyBytes)),
+      derOctetString(derOctetString(kp.secretKey)),
     ]);
 
     const loadedRaw = NobleLocalSigner.fromPkcs8Der(rawDer);

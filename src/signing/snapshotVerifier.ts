@@ -1,3 +1,4 @@
+import { NotSupportedError } from "../core/store.js";
 import type { LocalVerifier } from "./localSigner.js";
 import { Rfc3161TimestampClient } from "./rfc3161.js";
 import type { HashAlgorithmName } from "./signatureAlgorithm.js";
@@ -44,16 +45,24 @@ export class SnapshotVerifier {
     verifier: LocalVerifier,
     options: VerifyOptions = {},
   ): VerificationResult {
+    if (options.checkTsaRevocation || options.checkSignerRevocation) {
+      throw new NotSupportedError(
+        "Certificate revocation checking (CRL/OCSP) is not supported in pure TypeScript.",
+      );
+    }
+
     const warnings: string[] = [];
 
+    const canonical = signed.getRecordBytes();
+    let localOk: boolean;
     if (verifier.algorithmOid !== signed.localSignatureAlgorithmOid) {
       warnings.push(
         `Verifier OID ${verifier.algorithmOid} differs from snapshot OID ${signed.localSignatureAlgorithmOid}.`,
       );
+      localOk = false;
+    } else {
+      localOk = verifier.verify(canonical, signed.localSignature);
     }
-
-    const canonical = signed.record.toCanonicalBytes();
-    const localOk = verifier.verify(canonical, signed.localSignature);
 
     // RFC 3161
     const tsaPresent = signed.rfc3161Token !== null && signed.rfc3161Token.length > 0;

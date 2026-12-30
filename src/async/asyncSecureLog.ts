@@ -8,6 +8,7 @@ interface PendingAppend {
   options?: AppendOptions;
   resolve: (result: AppendResult) => void;
   reject: (err: unknown) => void;
+  cleanup?: () => void;
   settled: boolean;
 }
 
@@ -15,6 +16,7 @@ interface FlushBarrier {
   threshold: bigint;
   resolve: () => void;
   reject: (err: unknown) => void;
+  cleanup?: () => void;
 }
 
 export interface AsyncSecureLogOptions extends SecureLogOpenOptions {
@@ -143,16 +145,15 @@ export class AsyncSecureLog {
         settled: false,
       };
       if (signal) {
-        signal.addEventListener(
-          "abort",
-          () => {
-            if (!pending.settled) {
-              pending.settled = true;
-              pending.reject(abortError(signal));
-            }
-          },
-          { once: true },
-        );
+        const onAbort = () => {
+          if (!pending.settled) {
+            pending.settled = true;
+            pending.cleanup?.();
+            pending.reject(abortError(signal));
+          }
+        };
+        pending.cleanup = () => signal.removeEventListener("abort", onAbort);
+        signal.addEventListener("abort", onAbort, { once: true });
       }
       this.queue.push(pending);
       this.scheduleWorker();
@@ -202,17 +203,16 @@ export class AsyncSecureLog {
     return new Promise<void>((resolve, reject) => {
       const barrier: FlushBarrier = { threshold, resolve, reject };
       if (signal) {
-        signal.addEventListener(
-          "abort",
-          () => {
-            const idx = this.pendingFlushes.indexOf(barrier);
-            if (idx >= 0) {
-              this.pendingFlushes.splice(idx, 1);
-              reject(abortError(signal));
-            }
-          },
-          { once: true },
-        );
+        const onAbort = () => {
+          const idx = this.pendingFlushes.indexOf(barrier);
+          if (idx >= 0) {
+            this.pendingFlushes.splice(idx, 1);
+            barrier.cleanup?.();
+            reject(abortError(signal));
+          }
+        };
+        barrier.cleanup = () => signal.removeEventListener("abort", onAbort);
+        signal.addEventListener("abort", onAbort, { once: true });
       }
       this.pendingFlushes.push(barrier);
       this.scheduleWorker();
@@ -238,7 +238,9 @@ export class AsyncSecureLog {
     }
 
     while (this.pendingFlushes.length > 0) {
-      this.pendingFlushes.shift()!.reject(new Error("AsyncSecureLog closed."));
+      const barrier = this.pendingFlushes.shift()!;
+      barrier.cleanup?.();
+      barrier.reject(new Error("AsyncSecureLog closed."));
     }
 
     this.closed = true;
@@ -281,17 +283,33 @@ export class AsyncSecureLog {
       this.spaceWaiters.shift()!();
     }
 
+    // Skip already-settled/aborted items so canceled appends are NOT written to disk
+    const active: PendingAppend[] = [];
+    for (const item of batch) {
+      if (item.settled) {
+        item.cleanup?.();
+      } else {
+        active.push(item);
+      }
+    }
+
+    if (active.length === 0) {
+      this.markBatchCompleted(batch);
+      return;
+    }
+
     const results: AppendResult[] = [];
     try {
-      for (const item of batch) {
+      for (const item of active) {
         results.push(this.log.appendNoFlush(item.payload, item.options));
       }
       this.log.flush();
     } catch (err) {
       this.logger?.error?.(
-        `AsyncSecureLog: batch write/flush failed for ${batch.length} entries: ${(err as Error).message}`,
+        `AsyncSecureLog: batch write/flush failed for ${active.length} entries: ${(err as Error).message}`,
       );
-      for (const item of batch) {
+      for (const item of active) {
+        item.cleanup?.();
         if (!item.settled) {
           item.settled = true;
           item.reject(err);
@@ -301,10 +319,12 @@ export class AsyncSecureLog {
       return;
     }
 
-    for (let i = 0; i < batch.length; i++) {
-      if (!batch[i].settled) {
-        batch[i].settled = true;
-        batch[i].resolve(results[i]);
+    for (let i = 0; i < active.length; i++) {
+      const item = active[i];
+      item.cleanup?.();
+      if (!item.settled) {
+        item.settled = true;
+        item.resolve(results[i]);
       }
     }
     this.markBatchCompleted(batch);
@@ -318,6 +338,7 @@ export class AsyncSecureLog {
     for (let i = this.pendingFlushes.length - 1; i >= 0; i--) {
       if (this.completedWatermark >= this.pendingFlushes[i].threshold) {
         const barrier = this.pendingFlushes.splice(i, 1)[0];
+        barrier.cleanup?.();
         barrier.resolve();
       }
     }

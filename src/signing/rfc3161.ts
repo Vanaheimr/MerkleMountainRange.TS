@@ -31,6 +31,7 @@ import {
   tryMapHashOid,
 } from "./signatureAlgorithm.js";
 import {
+  OID_EKU_TIMESTAMPING,
   type ParsedX509Certificate,
   parseX509Certificate,
   validateCertificateChain,
@@ -39,7 +40,10 @@ import {
 
 const OID_SIGNED_DATA = "1.2.840.113549.1.7.2";
 const OID_TST_INFO = "1.2.840.113549.1.9.16.1.4";
+const OID_CONTENT_TYPE = "1.2.840.113549.1.9.3";
 const OID_MESSAGE_DIGEST = "1.2.840.113549.1.9.4";
+
+export const DEFAULT_MAX_TSA_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 export interface TsaVerifyResult {
   readonly valid: boolean;
@@ -69,6 +73,7 @@ interface ParsedSignerInfo {
   readonly signedAttrsRaw?: Uint8Array;
   readonly signedAttrsNodes?: DerNode[];
   readonly sigAlgOid: string;
+  readonly sigAlgParamsRaw: Uint8Array | null;
   readonly signature: Uint8Array;
 }
 
@@ -80,10 +85,12 @@ export { validateCertificateChain };
 export class Rfc3161TimestampClient {
   readonly tsaUrl: string;
   readonly timeoutMs: number;
+  readonly maxResponseBytes: number;
 
-  constructor(tsaUrl: string, timeoutMs = 30_000) {
+  constructor(tsaUrl: string, timeoutMs = 30_000, maxResponseBytes = DEFAULT_MAX_TSA_RESPONSE_BYTES) {
     this.tsaUrl = tsaUrl;
     this.timeoutMs = timeoutMs;
+    this.maxResponseBytes = maxResponseBytes;
   }
 
   async requestToken(
@@ -138,13 +145,22 @@ export class Rfc3161TimestampClient {
       if (ct !== "application/timestamp-reply") {
         throw new InvalidDataError(`TSA returned wrong content-type: ${ct}`);
       }
-      respBytes = new Uint8Array(await resp.arrayBuffer());
+      const clHeader = resp.headers.get("content-length");
+      if (clHeader !== null) {
+        const declared = Number(clHeader);
+        if (Number.isFinite(declared) && declared > this.maxResponseBytes) {
+          throw new InvalidDataError(
+            `TSA response Content-Length (${declared}) exceeds limit (${this.maxResponseBytes} bytes).`,
+          );
+        }
+      }
+      respBytes = await readBoundedResponse(resp, this.maxResponseBytes);
     } finally {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onOuterAbort);
     }
 
-    return extractTokenFromTimeStampResp(respBytes, expectedNonce);
+    return extractTokenFromTimeStampResp(respBytes, expectedNonce, hashOid, hash);
   }
 
   static verifyToken(
@@ -239,14 +255,69 @@ function resolveHashAlg(
   explicit: HashAlgorithmName | null | undefined,
   warnings: string[],
 ): HashAlgorithmName | null {
-  if (explicit) return explicit;
+  if (explicit) {
+    const expectedOid = oidForHashAlg(explicit);
+    if (tokenHashOid !== expectedOid) {
+      warnings.push(
+        `TSA token hash algorithm OID (${tokenHashOid}) does not match expected ${explicit} (${expectedOid}).`,
+      );
+      return null;
+    }
+    return explicit;
+  }
   const mapped = tryMapHashOid(tokenHashOid);
   if (mapped) return mapped;
   warnings.push(`Unsupported hash algorithm in TSA token: ${tokenHashOid}`);
   return null;
 }
 
-function extractTokenFromTimeStampResp(respBytes: Uint8Array, expectedNonce: bigint): Uint8Array {
+async function readBoundedResponse(resp: Response, maxBytes: number): Promise<Uint8Array> {
+  if (!resp.body) {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new InvalidDataError(
+        `TSA response size (${buf.length}) exceeds limit (${maxBytes} bytes).`,
+      );
+    }
+    return buf;
+  }
+
+  const reader = resp.body.getReader() as ReadableStreamDefaultReader<Uint8Array>;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const step = await reader.read();
+      if (step.done) break;
+      const value = step.value;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new InvalidDataError(
+          `TSA response size (${total}) exceeds limit (${maxBytes} bytes).`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+function extractTokenFromTimeStampResp(
+  respBytes: Uint8Array,
+  expectedNonce: bigint,
+  expectedHashOid: string,
+  expectedHash: Uint8Array,
+): Uint8Array {
   const root = parseDer(respBytes);
   if (root.tag !== TAG_SEQUENCE) throw new InvalidDataError("TimeStampResp is not a SEQUENCE.");
   const items = root.children();
@@ -267,8 +338,20 @@ function extractTokenFromTimeStampResp(respBytes: Uint8Array, expectedNonce: big
   const tokenDer = Uint8Array.from(items[1].raw);
   const parsed = parseTimeStampToken(tokenDer, [], []);
   if (!parsed) throw new InvalidDataError("Invalid timeStampToken in TSA response.");
-  if (parsed.nonce !== null && parsed.nonce !== expectedNonce) {
+  // RFC 3161 §2.4.1: if the request contained a nonce, the response MUST contain the same nonce.
+  if (parsed.nonce === null) {
+    throw new InvalidDataError("TSA response omitted required nonce (RFC 3161 §2.4.1).");
+  }
+  if (parsed.nonce !== expectedNonce) {
     throw new InvalidDataError("TSA response nonce mismatch.");
+  }
+  if (parsed.hashAlgorithmOid !== expectedHashOid) {
+    throw new InvalidDataError(
+      `TSA response hashAlgorithm OID (${parsed.hashAlgorithmOid}) does not match request (${expectedHashOid}).`,
+    );
+  }
+  if (!fixedTimeEquals(parsed.hashedMessage, expectedHash)) {
+    throw new InvalidDataError("TSA response messageImprint digest does not match request.");
   }
   return tokenDer;
 }
@@ -344,6 +427,10 @@ function parseTimeStampToken(
       return null;
     }
     const hashAlgSeq = msgImprint[0].children();
+    if (hashAlgSeq.length === 0 || hashAlgSeq[0].tag !== TAG_OID) {
+      warnings.push("Token decoding failed: invalid MessageImprint hashAlgorithm.");
+      return null;
+    }
     const hashAlgorithmOid = decodeOid(hashAlgSeq[0].content);
     const hashedMessage = Uint8Array.from(msgImprint[1].content);
     const serialNumber = decodeIntegerBigInt(tstFields[3].content);
@@ -416,6 +503,9 @@ function parseSignerInfo(node: DerNode): ParsedSignerInfo {
   if (sidNode.tag === TAG_SEQUENCE) {
     sidType = "issuerAndSerial";
     const sidParts = sidNode.children();
+    if (sidParts.length < 2 || sidParts[1].tag !== TAG_INTEGER) {
+      throw new InvalidDataError("Invalid IssuerAndSerialNumber.");
+    }
     issuerDer = sidParts[0].raw;
     serialBytes = sidParts[1].content;
   } else if (sidNode.tagClass === 2 && sidNode.tagNumber === 0) {
@@ -425,7 +515,11 @@ function parseSignerInfo(node: DerNode): ParsedSignerInfo {
     throw new InvalidDataError("Unsupported SignerIdentifier.");
   }
 
-  const digestAlgOid = decodeOid(fields[idx++].children()[0].content);
+  const digestAlgParts = fields[idx++].children();
+  if (digestAlgParts.length === 0 || digestAlgParts[0].tag !== TAG_OID) {
+    throw new InvalidDataError("Invalid SignerInfo digestAlgorithm.");
+  }
+  const digestAlgOid = decodeOid(digestAlgParts[0].content);
 
   let signedAttrsRaw: Uint8Array | undefined;
   let signedAttrsNodes: DerNode[] | undefined;
@@ -435,7 +529,19 @@ function parseSignerInfo(node: DerNode): ParsedSignerInfo {
     idx++;
   }
 
-  const sigAlgOid = decodeOid(fields[idx++].children()[0].content);
+  if (idx + 1 >= fields.length) {
+    throw new InvalidDataError("SignerInfo missing signatureAlgorithm or signature.");
+  }
+  const sigAlgParts = fields[idx++].children();
+  if (sigAlgParts.length === 0 || sigAlgParts[0].tag !== TAG_OID) {
+    throw new InvalidDataError("Invalid SignerInfo signatureAlgorithm.");
+  }
+  const sigAlgOid = decodeOid(sigAlgParts[0].content);
+  const sigAlgParamsRaw =
+    sigAlgParts.length >= 2 ? Uint8Array.from(sigAlgParts[1].raw) : null;
+  if (fields[idx].tag !== TAG_OCTET_STRING) {
+    throw new InvalidDataError("Invalid SignerInfo signature OCTET STRING.");
+  }
   const signature = Uint8Array.from(fields[idx].content);
 
   return {
@@ -447,6 +553,7 @@ function parseSignerInfo(node: DerNode): ParsedSignerInfo {
     signedAttrsRaw,
     signedAttrsNodes,
     sigAlgOid,
+    sigAlgParamsRaw,
     signature,
   };
 }
@@ -475,7 +582,7 @@ function matchSignerCert(
       }
     }
   }
-  return certs.length === 1 ? certs[0] : null;
+  return null;
 }
 
 function verifyParsedTokenForHash(
@@ -511,9 +618,12 @@ function verifyParsedTokenForHash(
   if (si.signedAttrsRaw && si.signedAttrsNodes) {
     const computedDigest = hashData(parsed.tstInfoDer, digestAlg);
     let foundMd = false;
+    let foundCt = false;
     for (const attr of si.signedAttrsNodes) {
       const parts = attr.children();
-      if (parts.length >= 2 && decodeOid(parts[0].content) === OID_MESSAGE_DIGEST) {
+      if (parts.length < 2 || parts[0].tag !== TAG_OID) continue;
+      const attrOid = decodeOid(parts[0].content);
+      if (attrOid === OID_MESSAGE_DIGEST) {
         const vals = parts[1].children();
         if (vals.length >= 1 && vals[0].tag === TAG_OCTET_STRING) {
           if (!fixedTimeEquals(vals[0].content, computedDigest)) {
@@ -521,9 +631,24 @@ function verifyParsedTokenForHash(
             return { valid: false, timestamp: null, signerCertificate: null, warnings };
           }
           foundMd = true;
-          break;
+        }
+      } else if (attrOid === OID_CONTENT_TYPE) {
+        const vals = parts[1].children();
+        if (vals.length >= 1 && vals[0].tag === TAG_OID) {
+          const ctOid = decodeOid(vals[0].content);
+          if (ctOid !== OID_TST_INFO) {
+            warnings.push(
+              `CMS signedAttrs contentType (${ctOid}) does not match id-ct-TSTInfo (${OID_TST_INFO}).`,
+            );
+            return { valid: false, timestamp: null, signerCertificate: null, warnings };
+          }
+          foundCt = true;
         }
       }
+    }
+    if (!foundCt) {
+      warnings.push("CMS signedAttrs missing mandatory contentType attribute (id-ct-TSTInfo).");
+      return { valid: false, timestamp: null, signerCertificate: null, warnings };
     }
     if (!foundMd) {
       warnings.push("CMS signedAttrs missing messageDigest attribute.");
@@ -540,9 +665,17 @@ function verifyParsedTokenForHash(
     digestAlg,
     dataToVerify,
     si.signature,
+    si.sigAlgParamsRaw,
   );
   if (!sigOk) {
     warnings.push("Token signature verification against data hash failed.");
+    return { valid: false, timestamp: null, signerCertificate: null, warnings };
+  }
+
+  if (!parsed.signerCertificate.extendedKeyUsages.includes(OID_EKU_TIMESTAMPING)) {
+    warnings.push(
+      `TSA signer certificate '${parsed.signerCertificate.subject}' missing required ExtendedKeyUsage id-kp-timeStamping (${OID_EKU_TIMESTAMPING}).`,
+    );
     return { valid: false, timestamp: null, signerCertificate: null, warnings };
   }
 
@@ -563,6 +696,7 @@ function verifyParsedTokenForHash(
       trustAnchors,
       allExtras,
       warnings,
+      { requireTsaEku: true },
     );
     if (!chainOk) {
       return { valid: false, timestamp: null, signerCertificate: null, warnings };

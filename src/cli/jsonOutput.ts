@@ -97,3 +97,27 @@ export interface ErsVerifyJsonResult {
   ArchiveTimeStamps: ErsAtsJson[];
   Verified: boolean;
 }
+
+export interface AppendJsonResult {
+  Command: string;
+  Directory: string;
+  LeafIndex: number;
+  LeafPosition: number;
+  MmrSize: number;
+  LeafCount: number;
+  Root: string;
+}
+
+export interface VerifyChainJsonResult {
+  Command: string;
+  Directory: string;
+  Verified: boolean;
+  SegmentCount: number;
+}
+
+export interface CheckVectorsJsonResult {
+  Command: string;
+  Verified: boolean;
+  ChecksRun: number;
+  Failures: string[];
+}

@@ -10,6 +10,7 @@ const SIGNED_MAGIC = asciiEncode("VHRSGN01");
  */
 export class SignedSnapshot {
   readonly record: SnapshotRecord;
+  readonly rawRecordBytes: Uint8Array | null;
   readonly rfc3161Token: Uint8Array | null;
   readonly localSignatureAlgorithmOid: string;
   readonly localSignature: Uint8Array;
@@ -17,12 +18,14 @@ export class SignedSnapshot {
 
   constructor(params: {
     record: SnapshotRecord;
+    rawRecordBytes?: Uint8Array | null;
     rfc3161Token?: Uint8Array | null;
     localSignatureAlgorithmOid: string;
     localSignature: Uint8Array;
     signerCertificateDer?: Uint8Array | null;
   }) {
     this.record = params.record;
+    this.rawRecordBytes = params.rawRecordBytes ? Uint8Array.from(params.rawRecordBytes) : null;
     this.rfc3161Token = params.rfc3161Token ? Uint8Array.from(params.rfc3161Token) : null;
     this.localSignatureAlgorithmOid = params.localSignatureAlgorithmOid;
     this.localSignature = Uint8Array.from(params.localSignature);
@@ -31,8 +34,18 @@ export class SignedSnapshot {
       : null;
   }
 
+  /**
+   * Returns the exact canonical record bytes to verify/sign against,
+   * preserving original `VHRSNAP1` bytes when parsed from a V1 signed snapshot.
+   */
+  getRecordBytes(): Uint8Array {
+    return this.rawRecordBytes
+      ? Uint8Array.from(this.rawRecordBytes)
+      : this.record.toCanonicalBytes();
+  }
+
   serialize(): Uint8Array {
-    const record = this.record.toCanonicalBytes();
+    const record = this.rawRecordBytes ?? this.record.toCanonicalBytes();
     const algBytes = asciiEncode(this.localSignatureAlgorithmOid);
     const tsa = this.rfc3161Token ?? new Uint8Array(0);
     const cert = this.signerCertificateDer ?? new Uint8Array(0);
@@ -92,6 +105,7 @@ export class SignedSnapshot {
 
     return new SignedSnapshot({
       record: SnapshotRecord.parseCanonical(r1.data),
+      rawRecordBytes: r1.data,
       rfc3161Token: r2.data.length === 0 ? null : r2.data,
       localSignatureAlgorithmOid: asciiDecode(r3.data),
       localSignature: r4.data,

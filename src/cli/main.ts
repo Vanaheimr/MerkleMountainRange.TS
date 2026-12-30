@@ -1,39 +1,52 @@
 #!/usr/bin/env node
-import { pathToFileURL } from "node:url";
-import { InvalidDataError } from "../core/store.js";
+import fs from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { InvalidDataError, NotSupportedError } from "../core/store.js";
 import { CliArgError, extractCommand, hasFlag } from "./cliArgs.js";
 import {
   type CliIo,
+  runAppend,
+  runCheckVectors,
   runErs,
   runInfo,
   runKeygen,
   runSelfTest,
   runSign,
   runVerify,
+  runVerifyChain,
   runVerifySnapshot,
 } from "./commands.js";
 
 const USAGE = `Vanaheimr.Mmr (TypeScript) — secure log tool
 
 Global flags (passed anywhere):
-  --json                   structured JSON output on stdout (info/verify commands)
+  --json                   structured JSON output on stdout
   --quiet                  warnings and errors only
   --verbose                debug-level logging
 
 Subcommands:
   selftest                 run all built-in self tests
 
-  info DIR [--json]        print MMR size, leaf count, current root
+  info DIR [--json]        print MMR size, leaf count, current root (read-only)
 
-  verify DIR [--snapshot FILE] [--public-key PEM]
+  append DIR --data UTF8 [--producer ID --seq INT64] [--json]
+                           append an entry to the log
+
+  verify DIR [--recover] [--snapshot FILE] [--public-key PEM]
              [--tsa-trust PEM] [--signer-trust PEM] [--check-revocation]
              [--pqc-backend auto|native|bouncycastle]
-                           verify entire log; optionally cross-check against
-                           a signed snapshot, with optional TSA/signer trust anchors
+                           verify entire log (read-only by default; pass --recover
+                           to perform 3-file power-loss recovery before verifying)
+
+  verify-chain ROOT_DIR [--json]
+                           verify RotatingSecureLog segment chain (read-only)
+
+  check-vectors GOLDEN_VECTORS.json [--json]
+                           verify frozen golden conformance vectors
 
   sign DIR --key PEM [--cert PEM] [--signer-id ID]
            [--algorithm NAME] [--pqc-backend auto|native|bouncycastle]
-           [--tsa URL] [--out FILE]
+           [--tsa URL] [--tsa-hash ALG] [--out FILE]
            [--attr KEY=VALUE]*   audit-trail attributes
                            create a signed snapshot of the log root
 
@@ -49,7 +62,11 @@ Subcommands:
                  ml-dsa-44 | ml-dsa-65 | ml-dsa-87 |
                  slh-dsa-sha2-128s | slh-dsa-sha2-128f |
                  slh-dsa-sha2-192s | slh-dsa-sha2-192f |
-                 slh-dsa-sha2-256s | slh-dsa-sha2-256f
+                 slh-dsa-sha2-256s | slh-dsa-sha2-256f |
+                 hybrid-ed25519-ml-dsa-44 | hybrid-ecdsa-p256-ml-dsa-44 |
+                 hybrid-ed25519-ml-dsa-65 | hybrid-ecdsa-p384-ml-dsa-65 |
+                 hybrid-ed448-ml-dsa-87 | hybrid-ecdsa-p521-ml-dsa-87 |
+                 hybrid-ed25519-slh-dsa-sha2-128f | hybrid-ecdsa-p256-slh-dsa-sha2-128f
 
   ers create   SNAPSHOT --tsa URL --out ER_FILE [--hash sha256]
   ers renew-ts ER_FILE  --tsa URL --out ER_FILE
@@ -80,8 +97,14 @@ export async function runCli(
         return await runSelfTest(io);
       case "info":
         return runInfo(subArgs, io);
+      case "append":
+        return runAppend(subArgs, io);
       case "verify":
         return runVerify(subArgs, io);
+      case "verify-chain":
+        return runVerifyChain(subArgs, io);
+      case "check-vectors":
+        return runCheckVectors(subArgs, io);
       case "sign":
         return await runSign(subArgs, io);
       case "verify-snapshot":
@@ -104,7 +127,9 @@ export async function runCli(
     io.stderr.write(`Error: ${e.message}\n`);
     if (verbose && e.stack) io.stderr.write(e.stack + "\n");
 
-    if (e instanceof CliArgError || e instanceof RangeError) return 2;
+    if (e instanceof CliArgError || e instanceof NotSupportedError || e instanceof RangeError) {
+      return 2;
+    }
     if (
       e instanceof InvalidDataError ||
       e.code === "ENOENT" ||
@@ -124,8 +149,15 @@ export async function runCli(
   }
 }
 
-const isDirectRun =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+})();
+
 if (isDirectRun) {
   const code = await runCli(process.argv.slice(2));
   process.exit(code);
