@@ -273,11 +273,15 @@ export class NobleLocalSigner implements LocalSigner {
     throw new Error(`Unsupported signature algorithm: ${this.algorithm}`);
   }
 
-  async signAsync(data: Uint8Array, signal?: AbortSignal): Promise<Uint8Array> {
+  signAsync(data: Uint8Array, signal?: AbortSignal): Promise<Uint8Array> {
     if (signal?.aborted) {
-      throw signal.reason ?? new Error("Operation aborted.");
+      const err =
+        signal.reason instanceof Error
+          ? signal.reason
+          : new Error(typeof signal.reason === "string" ? signal.reason : "Operation aborted.");
+      return Promise.reject(err);
     }
-    return this.sign(data);
+    return Promise.resolve(this.sign(data));
   }
 
   toVerifier(): NobleLocalVerifier {

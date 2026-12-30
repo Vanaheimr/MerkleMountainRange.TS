@@ -1,5 +1,4 @@
-import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, expect, it } from "vitest";
 import {
   InvalidDataError,
   SignatureAlgorithmInfo,
@@ -12,7 +11,7 @@ function makeRecord(attrs?: Record<string, string> | null): SnapshotRecord {
     mmrSize: 42n,
     leafCount: 7n,
     hashAlgorithmId: SnapshotRecord.HASH_ALG_SHA256,
-    root: new Uint8Array(32),
+    root: new Uint8Array(32).fill(0xab),
     createdAt: new Date(3600 * 1000),
     nonce: new Uint8Array([1, 2, 3]),
     signerId: "test-signer",
@@ -52,51 +51,63 @@ function buildV1Bytes(): Uint8Array {
 }
 
 describe("SnapshotRecord & SignedSnapshot", () => {
-  it("round-trips V2 with and without attributes in canonical order", () => {
+  it("round-trips V2 snapshot without attributes", () => {
     const rec = makeRecord();
     const rt = SnapshotRecord.parseCanonical(rec.toCanonicalBytes());
-    assert.equal(rt.mmrSize, 42n);
-    assert.equal(rt.leafCount, 7n);
-    assert.equal(rt.signerId, "test-signer");
-    assert.deepEqual(rt.attributes, {});
-
-    const b1 = makeRecord({ b: "2", a: "1", empty: "" }).toCanonicalBytes();
-    const b2 = makeRecord({ empty: "", a: "1", b: "2" }).toCanonicalBytes();
-    assert.deepEqual(b1, b2);
-
-    const rtAttrs = SnapshotRecord.parseCanonical(b1);
-    assert.equal(rtAttrs.attributes?.a, "1");
-    assert.equal(rtAttrs.attributes?.b, "2");
-    assert.equal(rtAttrs.attributes?.empty, "");
+    expect(rt.mmrSize).toBe(42n);
+    expect(rt.leafCount).toBe(7n);
+    expect(rt.hashAlgorithmId).toBe(SnapshotRecord.HASH_ALG_SHA256);
+    expect(rt.root).toEqual(rec.root);
+    expect(rt.createdAt.getTime()).toBe(3600 * 1000);
+    expect(rt.nonce).toEqual(new Uint8Array([1, 2, 3]));
+    expect(rt.signerId).toBe("test-signer");
+    expect(rt.attributes).toEqual({});
   });
 
-  it("parses V1 snapshot", () => {
+  it("round-trips V2 snapshot with attributes", () => {
+    const rec = makeRecord({ operator: "alice", host: "cp42", empty: "" });
+    const rt = SnapshotRecord.parseCanonical(rec.toCanonicalBytes());
+    expect(rt.attributes).toEqual({ empty: "", host: "cp42", operator: "alice" });
+  });
+
+  it("serializes attributes in canonical UTF-16 ordinal order regardless of insertion order", () => {
+    const b1 = makeRecord({ z: "last", a: "first", B: "upper", empty: "" }).toCanonicalBytes();
+    const b2 = makeRecord({ empty: "", B: "upper", a: "first", z: "last" }).toCanonicalBytes();
+    expect(b1).toEqual(b2);
+  });
+
+  it("parses legacy V1 snapshot", () => {
     const rt = SnapshotRecord.parseCanonical(buildV1Bytes());
-    assert.equal(rt.mmrSize, 42n);
-    assert.equal(rt.signerId, "v1-signer");
-    assert.equal(rt.attributes, null);
+    expect(rt.mmrSize).toBe(42n);
+    expect(rt.leafCount).toBe(7n);
+    expect(rt.signerId).toBe("v1-signer");
+    expect(rt.attributes).toBeNull();
   });
 
-  it("rejects truncated and trailing bytes", () => {
+  it("throws InvalidDataError for every truncated prefix of a V2 snapshot", () => {
     const full = makeRecord({ k: "v" }).toCanonicalBytes();
     for (let len = 0; len < full.length; len++) {
-      assert.throws(() => SnapshotRecord.parseCanonical(full.subarray(0, len)), InvalidDataError);
+      expect(() => SnapshotRecord.parseCanonical(full.subarray(0, len))).toThrow(InvalidDataError);
     }
+  });
 
+  it("rejects trailing bytes on both V2 and V1 snapshots", () => {
+    const full = makeRecord({ k: "v" }).toCanonicalBytes();
     const v2Trail = new Uint8Array(full.length + 1);
     v2Trail.set(full);
-    assert.throws(() => SnapshotRecord.parseCanonical(v2Trail), InvalidDataError);
+    expect(() => SnapshotRecord.parseCanonical(v2Trail)).toThrow(InvalidDataError);
 
     const v1 = buildV1Bytes();
     const v1Trail = new Uint8Array(v1.length + 1);
     v1Trail.set(v1);
-    assert.throws(() => SnapshotRecord.parseCanonical(v1Trail), InvalidDataError);
+    expect(() => SnapshotRecord.parseCanonical(v1Trail)).toThrow(InvalidDataError);
+  });
 
-    // Overflow length right after VHRSGN01
+  it("rejects overflow length and trailing bytes on SignedSnapshot", () => {
     const overflow = Buffer.alloc(12);
     overflow.write("VHRSGN01", 0, "ascii");
     overflow.writeInt32BE(0x7fffffff, 8);
-    assert.throws(() => SignedSnapshot.parse(overflow), InvalidDataError);
+    expect(() => SignedSnapshot.parse(overflow)).toThrow(InvalidDataError);
 
     const signed = new SignedSnapshot({
       record: makeRecord(),
@@ -107,6 +118,23 @@ describe("SnapshotRecord & SignedSnapshot", () => {
     const withTrail = new Uint8Array(ser.length + 1);
     withTrail.set(ser);
     withTrail[ser.length] = 0xff;
-    assert.throws(() => SignedSnapshot.parse(withTrail), InvalidDataError);
+    expect(() => SignedSnapshot.parse(withTrail)).toThrow(InvalidDataError);
+  });
+
+  it("round-trips SignedSnapshot with optional RFC 3161 token and signer certificate", () => {
+    const signed = new SignedSnapshot({
+      record: makeRecord({ env: "prod" }),
+      rfc3161Token: new Uint8Array([0x30, 0x03, 0x01, 0x01, 0xff]),
+      localSignatureAlgorithmOid: SignatureAlgorithmInfo.OID_ED25519,
+      localSignature: new Uint8Array(64).fill(0x55),
+      signerCertificateDer: new Uint8Array([0x30, 0x02, 0x05, 0x00]),
+    });
+
+    const parsed = SignedSnapshot.parse(signed.serialize());
+    expect(parsed.localSignatureAlgorithmOid).toBe(SignatureAlgorithmInfo.OID_ED25519);
+    expect(parsed.localSignature).toEqual(signed.localSignature);
+    expect(parsed.rfc3161Token).toEqual(signed.rfc3161Token);
+    expect(parsed.signerCertificateDer).toEqual(signed.signerCertificateDer);
+    expect(parsed.record.attributes?.env).toBe("prod");
   });
 });

@@ -441,7 +441,7 @@ function parseSignerInfo(node: DerNode): ParsedSignerInfo {
   }
 
   const sigAlgOid = decodeOid(fields[idx++].children()[0].content);
-  const signature = Uint8Array.from(fields[idx++].content);
+  const signature = Uint8Array.from(fields[idx].content);
 
   return {
     sidType,

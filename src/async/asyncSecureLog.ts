@@ -22,6 +22,12 @@ export interface AsyncSecureLogOptions extends SecureLogOpenOptions {
   maxBatchSize?: number;
 }
 
+function abortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  if (typeof signal?.reason === "string") return new Error(signal.reason);
+  return new Error("Operation aborted.");
+}
+
 /**
  * Asynchronous appender with bounded queue, batch flushing, backpressure,
  * and contiguous watermark-based flush barriers.
@@ -97,7 +103,7 @@ export class AsyncSecureLog {
       throw new Error("AsyncSecureLog is closed.");
     }
     if (signal?.aborted) {
-      throw signal.reason ?? new Error("Operation aborted.");
+      throw abortError(signal);
     }
 
     while (this.queue.length >= this.channelCapacity) {
@@ -108,7 +114,7 @@ export class AsyncSecureLog {
         const onAbort = () => {
           const idx = this.spaceWaiters.indexOf(onSpace);
           if (idx >= 0) this.spaceWaiters.splice(idx, 1);
-          reject(signal?.reason ?? new Error("Operation aborted."));
+          reject(abortError(signal));
         };
         const onSpace = () => {
           signal?.removeEventListener("abort", onAbort);
@@ -123,7 +129,7 @@ export class AsyncSecureLog {
       throw new Error("AsyncSecureLog is closed.");
     }
     if (signal?.aborted) {
-      throw signal.reason ?? new Error("Operation aborted.");
+      throw abortError(signal);
     }
 
     const seq = ++this.nextSeq;
@@ -142,7 +148,7 @@ export class AsyncSecureLog {
           () => {
             if (!pending.settled) {
               pending.settled = true;
-              pending.reject(signal.reason ?? new Error("Operation aborted."));
+              pending.reject(abortError(signal));
             }
           },
           { once: true },
@@ -163,7 +169,7 @@ export class AsyncSecureLog {
     const inflight: Array<{ promise: Promise<AppendResult>; done: boolean }> = [];
     for await (const payload of source) {
       if (signal?.aborted) {
-        throw signal.reason ?? new Error("Operation aborted.");
+        throw abortError(signal);
       }
       const entry = {
         promise: this.enqueue(payload, undefined, signal),
@@ -190,7 +196,7 @@ export class AsyncSecureLog {
       return Promise.resolve();
     }
     if (signal?.aborted) {
-      return Promise.reject(signal.reason ?? new Error("Operation aborted."));
+      return Promise.reject(abortError(signal));
     }
 
     return new Promise<void>((resolve, reject) => {
@@ -202,7 +208,7 @@ export class AsyncSecureLog {
             const idx = this.pendingFlushes.indexOf(barrier);
             if (idx >= 0) {
               this.pendingFlushes.splice(idx, 1);
-              reject(signal.reason ?? new Error("Operation aborted."));
+              reject(abortError(signal));
             }
           },
           { once: true },

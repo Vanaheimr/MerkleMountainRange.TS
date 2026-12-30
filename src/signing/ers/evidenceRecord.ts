@@ -218,7 +218,7 @@ export class EvidenceRecord {
           : chainHashAlg;
 
         let expectedRootHash: Uint8Array = new Uint8Array(0);
-        let treeValid = true;
+        let treeValid: boolean;
 
         if (i === 0 && j === 0) {
           const hData = hashData(originalData, atsHashAlg);

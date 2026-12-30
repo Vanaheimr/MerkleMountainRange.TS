@@ -1,8 +1,7 @@
-import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { describe, expect, it } from "vitest";
 import {
   FileMmrStore,
   InMemoryMmrStore,
@@ -19,14 +18,14 @@ describe("MerkleMountainRange", () => {
     const mmr = new MerkleMountainRange(store, hasher);
     for (let i = 0; i < 17; i++) mmr.append(Buffer.from(`e-${i}`));
 
-    assert.equal(mmr.leafCount, 17n);
-    assert.equal(mmr.size, MmrPosition.leafCountToSize(17n));
-    assert.equal(mmr.computeRoot().length, 32);
-    assert.equal(mmr.verifyInternalConsistency(), true);
+    expect(mmr.leafCount).toBe(17n);
+    expect(mmr.size).toBe(MmrPosition.leafCountToSize(17n));
+    expect(mmr.computeRoot().length).toBe(32);
+    expect(mmr.verifyInternalConsistency()).toBe(true);
     mmr.close();
   });
 
-  it("verifies inclusion proofs for all leaves and rejects tampered proofs", () => {
+  it("verifies inclusion proofs for all leaves", () => {
     const hasher = new Sha256MmrHasher();
     const store = new InMemoryMmrStore(hasher.hashSize);
     const mmr = new MerkleMountainRange(store, hasher);
@@ -37,24 +36,59 @@ describe("MerkleMountainRange", () => {
 
     for (let li = 0n; li < 19n; li++) {
       const proof = mmr.createInclusionProof(li);
-      assert.equal(MerkleMountainRange.verifyInclusionProof(hasher, proof, root), true);
+      expect(MerkleMountainRange.verifyInclusionProof(hasher, proof, root)).toBe(true);
     }
+    mmr.close();
+  });
+
+  it("rejects tampered inclusion proof leaf hash", () => {
+    const hasher = new Sha256MmrHasher();
+    const store = new InMemoryMmrStore(hasher.hashSize);
+    const mmr = new MerkleMountainRange(store, hasher);
+    let root: Uint8Array = new Uint8Array(0);
+    for (let i = 0; i < 15; i++) root = mmr.append(Buffer.from(`item-${i}`)).root;
 
     const p5 = mmr.createInclusionProof(5n);
     const tamperedHash = Uint8Array.from(p5.leafHash);
     tamperedHash[0] ^= 0xff;
-    assert.equal(
+    expect(
       MerkleMountainRange.verifyInclusionProof(hasher, { ...p5, leafHash: tamperedHash }, root),
-      false,
-    );
-    assert.equal(
-      MerkleMountainRange.verifyInclusionProof(hasher, { ...p5, leafIndex: 6n }, root),
+    ).toBe(false);
+    mmr.close();
+  });
+
+  it("rejects tampered inclusion proof leaf index", () => {
+    const hasher = new Sha256MmrHasher();
+    const store = new InMemoryMmrStore(hasher.hashSize);
+    const mmr = new MerkleMountainRange(store, hasher);
+    let root: Uint8Array = new Uint8Array(0);
+    for (let i = 0; i < 15; i++) root = mmr.append(Buffer.from(`item-${i}`)).root;
+
+    const p5 = mmr.createInclusionProof(5n);
+    expect(MerkleMountainRange.verifyInclusionProof(hasher, { ...p5, leafIndex: 6n }, root)).toBe(
       false,
     );
     mmr.close();
   });
 
-  it("validates consistency proofs for all pairs", () => {
+  it("rejects tampered inclusion proof sibling hash", () => {
+    const hasher = new Sha256MmrHasher();
+    const store = new InMemoryMmrStore(hasher.hashSize);
+    const mmr = new MerkleMountainRange(store, hasher);
+    let root: Uint8Array = new Uint8Array(0);
+    for (let i = 0; i < 15; i++) root = mmr.append(Buffer.from(`item-${i}`)).root;
+
+    const p5 = mmr.createInclusionProof(5n);
+    expect(p5.path.length).toBeGreaterThan(0);
+    const badPath = p5.path.map((s) => Uint8Array.from(s));
+    badPath[0][0] ^= 0x01;
+    expect(
+      MerkleMountainRange.verifyInclusionProof(hasher, { ...p5, path: badPath }, root),
+    ).toBe(false);
+    mmr.close();
+  });
+
+  it("validates consistency proofs for all pairs (0..23)", () => {
     const hasher = new Sha256MmrHasher();
     const store = new InMemoryMmrStore(hasher.hashSize);
     const mmr = new MerkleMountainRange(store, hasher);
@@ -69,16 +103,14 @@ describe("MerkleMountainRange", () => {
     for (let i = 0; i < sizes.length; i++) {
       for (let j = i; j < sizes.length; j++) {
         const proof = mmr.createConsistencyProof(sizes[i], sizes[j]);
-        assert.equal(
+        expect(
           MerkleMountainRange.verifyConsistencyProof(
             hasher,
             proof,
             rootBySize.get(sizes[i])!,
             rootBySize.get(sizes[j])!,
           ),
-          true,
-          `${sizes[i]} -> ${sizes[j]}`,
-        );
+        ).toBe(true);
       }
     }
     mmr.close();
@@ -89,7 +121,7 @@ describe("MerkleMountainRange", () => {
     const store = new InMemoryMmrStore(hasher.hashSize);
     store.append(new Uint8Array(hasher.hashSize));
     store.append(new Uint8Array(hasher.hashSize));
-    assert.throws(() => new MerkleMountainRange(store, hasher), InvalidDataError);
+    expect(() => new MerkleMountainRange(store, hasher)).toThrow(InvalidDataError);
     store.close();
   });
 
@@ -103,7 +135,7 @@ describe("MerkleMountainRange", () => {
         const store = FileMmrStore.open(file, hasher.hashSize);
         const mmr = new MerkleMountainRange(store, hasher);
         for (let i = 0; i < 3; i++) mmr.append(Buffer.from(`e-${i}`));
-        assert.equal(mmr.size, 4n);
+        expect(mmr.size).toBe(4n);
         rootAfter3 = mmr.computeRoot();
         mmr.close();
       }
@@ -113,14 +145,14 @@ describe("MerkleMountainRange", () => {
       {
         const store = FileMmrStore.open(file, hasher.hashSize);
         const mmr = new MerkleMountainRange(store, hasher);
-        assert.equal(mmr.size, 4n);
-        assert.equal(mmr.leafCount, 3n);
-        assert.deepEqual(mmr.computeRoot(), rootAfter3);
-        assert.equal(mmr.verifyInternalConsistency(), true);
+        expect(mmr.size).toBe(4n);
+        expect(mmr.leafCount).toBe(3n);
+        expect(mmr.computeRoot()).toEqual(rootAfter3);
+        expect(mmr.verifyInternalConsistency()).toBe(true);
 
         mmr.append(Buffer.from("e-3"));
-        assert.equal(mmr.size, 7n);
-        assert.equal(mmr.verifyInternalConsistency(), true);
+        expect(mmr.size).toBe(7n);
+        expect(mmr.verifyInternalConsistency()).toBe(true);
         mmr.close();
       }
     } finally {
@@ -128,13 +160,34 @@ describe("MerkleMountainRange", () => {
     }
   });
 
-  it("verifies historical inclusion proofs and consistency from zero", () => {
+  it("persists and reopens FileMmrStore with identical roots", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vmmr-file-"));
+    try {
+      const hasher = new Sha256MmrHasher();
+      const file = path.join(dir, "mmr.dat");
+      let root: Uint8Array;
+      {
+        const mmr = new MerkleMountainRange(FileMmrStore.open(file, hasher.hashSize), hasher);
+        for (let i = 0; i < 30; i++) mmr.append(Buffer.from(`f-${i}`));
+        root = mmr.computeRoot();
+        mmr.close();
+      }
+      {
+        const mmr = new MerkleMountainRange(FileMmrStore.open(file, hasher.hashSize), hasher);
+        expect(mmr.leafCount).toBe(30n);
+        expect(mmr.computeRoot()).toEqual(root);
+        expect(mmr.verifyInternalConsistency()).toBe(true);
+        mmr.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies historical inclusion proof against historical root and rejects against newer root", () => {
     const hasher = new Sha256MmrHasher();
     const store = new InMemoryMmrStore(hasher.hashSize);
     const mmr = new MerkleMountainRange(store, hasher);
-    const emptyRoot = mmr.computeRoot();
-    assert.equal(emptyRoot.length, 32);
-
     const roots = new Map<bigint, Uint8Array>();
     for (let i = 0; i < 20; i++) {
       const r = mmr.append(Buffer.from(`hist-${i}`));
@@ -143,20 +196,27 @@ describe("MerkleMountainRange", () => {
 
     const histSize = MmrPosition.leafCountToSize(9n);
     const histProof = mmr.createInclusionProof(4n, histSize);
-    assert.equal(
-      MerkleMountainRange.verifyInclusionProof(hasher, histProof, roots.get(histSize)!),
+    expect(MerkleMountainRange.verifyInclusionProof(hasher, histProof, roots.get(histSize)!)).toBe(
       true,
     );
-    assert.equal(
-      MerkleMountainRange.verifyInclusionProof(hasher, histProof, mmr.computeRoot()),
+    expect(MerkleMountainRange.verifyInclusionProof(hasher, histProof, mmr.computeRoot())).toBe(
       false,
     );
+    mmr.close();
+  });
 
+  it("verifies empty MMR root and consistency proof from zero", () => {
+    const hasher = new Sha256MmrHasher();
+    const store = new InMemoryMmrStore(hasher.hashSize);
+    const mmr = new MerkleMountainRange(store, hasher);
+    const emptyRoot = mmr.computeRoot();
+    expect(emptyRoot.length).toBe(32);
+
+    for (let i = 0; i < 12; i++) mmr.append(Buffer.from(`zero-${i}`));
     const fromZero = mmr.createConsistencyProof(0n, mmr.size);
-    assert.equal(
+    expect(
       MerkleMountainRange.verifyConsistencyProof(hasher, fromZero, emptyRoot, mmr.computeRoot()),
-      true,
-    );
+    ).toBe(true);
     mmr.close();
   });
 });

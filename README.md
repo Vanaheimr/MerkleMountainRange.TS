@@ -14,10 +14,12 @@ Wire-format compatible TypeScript port of [Vanaheimr/MerkleMountainRange.NET](ht
 - **RFC 4998 ERS**: `EvidenceRecord` with DER IMPLICIT tagging, §5.1 time-stamp renewal, §5.2 hash-tree renewal, monotonicity and renewal-before-expiry checks.
 - **CLI (`vmmr`)**: `selftest`, `info`, `verify`, `sign`, `verify-snapshot`, `keygen`, `ers` with `--json`, `--quiet`, `--verbose` flags.
 
-## Build & Test
+## Build, Lint & Test
 
 ```bash
 npm run build
+npm run lint
 npm test
+npm run test:coverage
 npm run selftest
 ```
