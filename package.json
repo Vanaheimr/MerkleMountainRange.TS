@@ -1,6 +1,6 @@
 {
   "name": "@vanaheimr/mmr",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "Append-only Merkle Mountain Range (MMR) library and CLI for tamper-evident logs with crash recovery, segment rotation, ECDSA/EdDSA/PQC snapshot signing, RFC 3161 timestamping, and RFC 4998 Evidence Records.",
   "license": "Apache-2.0",
   "author": "GraphDefined GmbH",
