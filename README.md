@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/ci.yml)
 [![Nightly](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/nightly.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/nightly.yml)
+[![Conformance CI](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml)
 
 Wire-format compatible TypeScript port of [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET) for tamper-evident append-only logs, powered by audited pure-TypeScript [`@noble/*`](https://paulmillr.com/noble/) cryptography (`@noble/hashes`, `@noble/curves`, `@noble/post-quantum`) — running across Node.js 24.11+, Deno, Bun, and modern browsers without requiring OpenSSL 3.5+ or native bindings.
 
@@ -14,11 +15,22 @@ Wire-format compatible TypeScript port of [Vanaheimr/MerkleMountainRange.NET](ht
 - **RFC 4998 ERS**: `EvidenceRecord` with DER IMPLICIT tagging, §5.1 time-stamp renewal, §5.2 hash-tree renewal, monotonicity and renewal-before-expiry checks.
 - **CLI (`vmmr`)**: `selftest`, `info`, `verify`, `sign`, `verify-snapshot`, `keygen`, `ers` with `--json`, `--quiet`, `--verbose` flags.
 
+
+## Conformance & Interoperability
+
+Cross-implementation binary wire-format compatibility, frozen golden test vectors, 14-algorithm cryptographic cross-verification, RFC 3161 / RFC 4998 ERS interop, OpenSSL CLI checks, and comparative benchmarks are verified continuously in: **[Vanaheimr/MMRConformanceTests](https://github.com/Vanaheimr/MMRConformanceTests)** 
+
+Sibling implementations tested for byte-for-byte interoperability:
+- **C# / .NET 11**: [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET)
+- **Rust**: [Vanaheimr/MerkleMountainRange.RS](https://github.com/Vanaheimr/MerkleMountainRange.RS)
+
+
 ## Entrypoints
 
 - **`@vanaheimr/mmr`** (`"browser"` / `"default"` or `@vanaheimr/mmr/browser`): 100% browser-safe core (`MmrPosition`, `Sha256MmrHasher`, `InMemoryMmrStore`, `MerkleMountainRange`, `FrameFormat`, `SnapshotRecord`, `SignedSnapshot`, `NobleLocalSigner`/`Verifier`, `x509`, `Rfc3161TimestampClient`, `SnapshotSigner`/`Verifier`, `EvidenceRecord`) with zero `node:*` imports or `Buffer` usage (verified via `tsconfig.browser.json`).
 - **`@vanaheimr/mmr`** (`"node"` or `@vanaheimr/mmr/node`): Full Node.js API adding `FileMmrStore`, `SecureLog`, `RotatingSecureLog`, `AsyncSecureLog`, `ReplayProtectionStore`, and filesystem PEM/snapshot/ERS helpers.
 - **`vmmr`** CLI (`bin`): `selftest`, `info`, `verify`, `sign`, `verify-snapshot`, `keygen`, `ers`.
+
 
 ## Build, Lint & Test
 
@@ -32,13 +44,3 @@ npm run selftest
 npm run verify
 ```
 
-## Conformance & Interoperability
-
-Cross-implementation binary wire-format compatibility, frozen golden test vectors, 14-algorithm cryptographic cross-verification, RFC 3161 / RFC 4998 ERS interop, OpenSSL CLI checks, and comparative benchmarks are verified continuously in:
-
-- **[Vanaheimr/MMRConformanceTests](https://github.com/Vanaheimr/MMRConformanceTests)** [![Conformance CI](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml)
-
-Sibling implementations tested for byte-for-byte interoperability:
-
-- **C# / .NET 11**: [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET)
-- **Rust**: [Vanaheimr/MerkleMountainRange.RS](https://github.com/Vanaheimr/MerkleMountainRange.RS)
