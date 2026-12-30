@@ -23,3 +23,14 @@ npm test
 npm run test:coverage
 npm run selftest
 ```
+
+## Conformance & Interoperability
+
+Cross-implementation binary wire-format compatibility, frozen golden test vectors, 14-algorithm cryptographic cross-verification, RFC 3161 / RFC 4998 ERS interop, OpenSSL CLI checks, and comparative benchmarks are verified continuously in:
+
+- **[Vanaheimr/MMRConformanceTests](https://github.com/Vanaheimr/MMRConformanceTests)** [![Conformance CI](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml)
+
+Sibling implementations tested for byte-for-byte interoperability:
+
+- **C# / .NET 11**: [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET)
+- **Rust**: [Vanaheimr/MerkleMountainRange.RS](https://github.com/Vanaheimr/MerkleMountainRange.RS)
