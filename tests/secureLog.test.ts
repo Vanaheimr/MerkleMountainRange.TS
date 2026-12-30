@@ -1,6 +1,8 @@
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DefaultFrameFormat,
@@ -226,6 +228,183 @@ describe("SecureLog", () => {
     expect(retry.leafIndex).toBe(3n);
     expect(recovered.entryCount).toBe(4n);
     recovered.close();
+  });
+
+  it("prevents concurrent in-process writers while allowing openReadOnly and releases cleanly on close", () => {
+    const baselineExitListeners = process.listenerCount("exit");
+    const lockPath = path.join(dir, ".vmmr.lock");
+
+    const writer1 = SecureLog.open(dir);
+    try {
+      writer1.append("locked-entry-0");
+      expect(fs.existsSync(lockPath)).toBe(true);
+      const lockInfo = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      expect(lockInfo.pid).toBe(process.pid);
+      expect(typeof lockInfo.createdAt).toBe("string");
+
+      // Second read-write open in the same process MUST fail
+      expect(() => SecureLog.open(dir)).toThrow(
+        /SecureLog directory is already locked by another writer/,
+      );
+
+      // Read-only open MUST succeed while writer holds the lock
+      const reader = SecureLog.openReadOnly(dir);
+      try {
+        expect(reader.entryCount).toBe(1n);
+        expect(reader.verifyEntry(0n)).toBe(true);
+      } finally {
+        reader.close();
+      }
+    } finally {
+      writer1.close();
+    }
+
+    // Lockfile removed and exit listener unregistered (no leak)
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(process.listenerCount("exit")).toBe(baselineExitListeners);
+
+    // Reopening read-write after close succeeds
+    const writer2 = SecureLog.open(dir);
+    try {
+      writer2.append("locked-entry-1");
+      expect(writer2.entryCount).toBe(2n);
+    } finally {
+      writer2.close();
+    }
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(process.listenerCount("exit")).toBe(baselineExitListeners);
+  });
+
+  it("releases writer lock if SecureLog.open throws midway", () => {
+    const log = SecureLog.open(dir);
+    log.append("entry-0");
+    log.close();
+
+    // Opening with a mismatched frameFormat throws midway after lock acquisition
+    const custom = new TestExtendedFrameFormat();
+    expect(() => SecureLog.open(dir, { frameFormat: custom })).toThrow();
+    expect(fs.existsSync(path.join(dir, ".vmmr.lock"))).toBe(false);
+
+    // Subsequent normal open succeeds
+    const reopened = SecureLog.open(dir);
+    expect(reopened.entryCount).toBe(1n);
+    reopened.close();
+  });
+
+  it("recovers stale .vmmr.lock left by a dead PID", () => {
+    const exitedChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    const deadPid = exitedChild.pid;
+    expect(deadPid).toBeGreaterThan(0);
+
+    const lockPath = path.join(dir, ".vmmr.lock");
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: deadPid, createdAt: "2020-01-01T00:00:00.000Z" }),
+      "utf8",
+    );
+
+    const log = SecureLog.open(dir);
+    try {
+      log.append("after-stale-lock");
+      const currentLock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      expect(currentLock.pid).toBe(process.pid);
+    } finally {
+      log.close();
+    }
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it("enforces cross-process writer lock while permitting read-only access", async () => {
+    const secureLogUrl = pathToFileURL(
+      path.resolve(import.meta.dirname, "../src/core/secureLog.ts"),
+    ).href;
+
+    const childScript = `
+      import module from "node:module";
+      module.registerHooks({
+        resolve(specifier, ctx, next) {
+          try {
+            return next(specifier, ctx);
+          } catch (err) {
+            if (specifier.endsWith(".js")) {
+              return next(specifier.slice(0, -3) + ".ts", ctx);
+            }
+            throw err;
+          }
+        },
+      });
+      const { SecureLog } = await import(${JSON.stringify(secureLogUrl)});
+      const log = SecureLog.open(process.argv[1]);
+      log.append("from-child-writer");
+      process.stdout.write("LOCKED\\n");
+      process.stdin.resume();
+      process.stdin.on("data", () => {
+        log.close();
+        process.exit(0);
+      });
+    `;
+
+    const child = spawn(process.execPath, ["--input-type=module", "-e", childScript, dir], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stderrText = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrText += chunk.toString("utf8");
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let out = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          out += chunk.toString("utf8");
+          if (out.includes("LOCKED")) resolve();
+        });
+        child.once("exit", (code) => {
+          if (!out.includes("LOCKED")) {
+            reject(new Error(`Child exited early (code ${code}): ${stderrText}`));
+          }
+        });
+        child.once("error", reject);
+      });
+
+      // Parent read-write open MUST be rejected with child's PID
+      expect(() => SecureLog.open(dir)).toThrow(
+        new RegExp(`already locked by another writer \\(pid ${child.pid}\\)`),
+      );
+
+      // Parent read-only open MUST succeed while child holds lock
+      const ro = SecureLog.openReadOnly(dir);
+      try {
+        expect(ro.entryCount).toBe(1n);
+        expect(Buffer.from(ro.read(0n).payload).toString("utf8")).toBe("from-child-writer");
+        expect(ro.verifyEntry(0n)).toBe(true);
+      } finally {
+        ro.close();
+      }
+
+      // Ask child to close cleanly and wait for exit
+      const exitPromise = new Promise<number | null>((resolve) => {
+        child.once("exit", (code) => resolve(code));
+      });
+      child.stdin.write("quit\n");
+      child.stdin.end();
+      const exitCode = await exitPromise;
+      expect(exitCode).toBe(0);
+
+      // Now parent read-write open MUST succeed
+      const parentLog = SecureLog.open(dir);
+      try {
+        parentLog.append("from-parent-after-child");
+        expect(parentLog.entryCount).toBe(2n);
+      } finally {
+        parentLog.close();
+      }
+    } finally {
+      if (child.exitCode === null) {
+        child.kill();
+      }
+    }
   });
 });
 

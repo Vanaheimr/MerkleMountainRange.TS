@@ -47,6 +47,18 @@ jobs:
       - name: Run unit & CLI tests with coverage (Vitest)
         run: npm run test:coverage
 
+      - name: Install Playwright Chromium
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            npx playwright-core install --with-deps chromium
+          else
+            npx playwright-core install chromium
+          fi
+        shell: bash
+
+      - name: Run real headless Chromium browser E2E test
+        run: npm run test:browser
+
       - name: Run CLI self-tests
         run: npm run selftest
 

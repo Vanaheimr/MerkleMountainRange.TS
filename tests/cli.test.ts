@@ -397,4 +397,184 @@ describe("CLI", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("generates and offline-verifies VHRPRF01 inclusion and consistency proofs via prove and verify-proof", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vmmr-cli-proof-"));
+    try {
+      const logDir = path.join(tmp, "log");
+      const log = SecureLog.open(logDir);
+      const sizes: bigint[] = [];
+      const roots: string[] = [];
+      for (let i = 0; i < 10; i++) {
+        const r = log.append(`proof-event-${i}`);
+        sizes.push(r.newSize);
+        roots.push(Buffer.from(r.root).toString("hex").toUpperCase());
+      }
+
+      // prove MUST open read-only and succeed even while a live writer holds the lock!
+      const incOutPath = path.join(tmp, "inc.proof.json");
+      const capInc = captureIo();
+      expect(
+        await runCli(
+          ["prove", logDir, "--leaf", "3", "--out", incOutPath, "--json"],
+          capInc.io,
+        ),
+      ).toBe(0);
+      const incJson = JSON.parse(capInc.getStdout());
+      const incFileJson = JSON.parse(fs.readFileSync(incOutPath, "utf8"));
+      expect(incFileJson).toEqual(incJson);
+      expect(incJson.Format).toBe("VHRPRF01");
+      expect(incJson.Type).toBe("inclusion");
+      expect(incJson.LeafIndex).toBe(3);
+      expect(incJson.LeafPosition).toBe(5);
+      expect(incJson.MmrSize).toBe(Number(sizes[9]));
+      expect(incJson.Root).toBe(roots[9]);
+      expect(incJson.LeafHash).toMatch(/^[0-9A-F]{64}$/);
+      expect(Array.isArray(incJson.Path)).toBe(true);
+      expect(Array.isArray(incJson.Peaks)).toBe(true);
+      expect(typeof incJson.PeakIndex).toBe("number");
+
+      // Historical inclusion proof (--at-size) to stdout (no --out)
+      const histSize = Number(sizes[5]); // after 6 leaves (size 10)
+      const capHist = captureIo();
+      expect(
+        await runCli(["prove", logDir, "--leaf", "3", "--at-size", String(histSize)], capHist.io),
+      ).toBe(0);
+      const histJson = JSON.parse(capHist.getStdout());
+      expect(histJson.Format).toBe("VHRPRF01");
+      expect(histJson.Type).toBe("inclusion");
+      expect(histJson.MmrSize).toBe(histSize);
+      expect(histJson.Root).toBe(roots[5]);
+
+      // Consistency proof (--from-size -> --to-size)
+      const consOutPath = path.join(tmp, "cons.proof.json");
+      const oldSize = Number(sizes[2]); // 3 leaves -> size 4
+      const newSize = Number(sizes[6]); // 7 leaves -> size 11
+      const capCons = captureIo();
+      expect(
+        await runCli(
+          [
+            "--json",
+            "prove",
+            logDir,
+            "--consistency",
+            "--from-size",
+            String(oldSize),
+            "--to-size",
+            String(newSize),
+            "--out",
+            consOutPath,
+          ],
+          capCons.io,
+        ),
+      ).toBe(0);
+      const consJson = JSON.parse(capCons.getStdout());
+      expect(consJson.Format).toBe("VHRPRF01");
+      expect(consJson.Type).toBe("consistency");
+      expect(consJson.OldSize).toBe(oldSize);
+      expect(consJson.NewSize).toBe(newSize);
+      expect(consJson.OldRoot).toBe(roots[2]);
+      expect(consJson.NewRoot).toBe(roots[6]);
+      expect(Array.isArray(consJson.OldPeaks)).toBe(true);
+      expect(Array.isArray(consJson.NewPeaks)).toBe(true);
+      expect(Array.isArray(consJson.ClimbHashes)).toBe(true);
+
+      // Consistency proof defaulting --to-size to latest size
+      const capConsLatest = captureIo();
+      expect(
+        await runCli(
+          ["prove", logDir, "--consistency", "--from-size", String(oldSize)],
+          capConsLatest.io,
+        ),
+      ).toBe(0);
+      const consLatestJson = JSON.parse(capConsLatest.getStdout());
+      expect(consLatestJson.NewSize).toBe(Number(sizes[9]));
+      expect(consLatestJson.NewRoot).toBe(roots[9]);
+
+      log.close();
+
+      // Remove log directory completely to prove verify-proof is 100% offline!
+      fs.rmSync(logDir, { recursive: true, force: true });
+
+      // Verify inclusion proof offline (embedded Root)
+      const capVerInc = captureIo();
+      expect(await runCli(["verify-proof", incOutPath, "--json"], capVerInc.io)).toBe(0);
+      expect(JSON.parse(capVerInc.getStdout())).toEqual({
+        Command: "verify-proof",
+        Type: "inclusion",
+        Verified: true,
+        LeafIndex: 3,
+        LeafPosition: 5,
+        MmrSize: Number(sizes[9]),
+        ExpectedRoot: roots[9],
+      });
+
+      // Verify inclusion proof with matching --root
+      const capVerIncRoot = captureIo();
+      expect(
+        await runCli(
+          ["--json", "verify-proof", incOutPath, "--root", roots[9].toLowerCase()],
+          capVerIncRoot.io,
+        ),
+      ).toBe(0);
+      expect(JSON.parse(capVerIncRoot.getStdout()).Verified).toBe(true);
+
+      // Wrong --root -> exit 1 & Verified: false
+      const wrongRoot = "00".repeat(32);
+      const capVerIncBad = captureIo();
+      expect(
+        await runCli(["verify-proof", incOutPath, "--root", wrongRoot, "--json"], capVerIncBad.io),
+      ).toBe(1);
+      expect(JSON.parse(capVerIncBad.getStdout()).Verified).toBe(false);
+
+      // Invalid hex in --root -> exit 2
+      expect(
+        await runCli(["verify-proof", incOutPath, "--root", "not-hex"], captureIo().io),
+      ).toBe(2);
+
+      // Tampered inclusion proof -> exit 1 & Verified: false
+      const tamperedIncPath = path.join(tmp, "inc.tampered.json");
+      const tamperedInc = { ...incJson, LeafHash: "FF".repeat(32) };
+      fs.writeFileSync(tamperedIncPath, JSON.stringify(tamperedInc), "utf8");
+      const capTamperedInc = captureIo();
+      expect(await runCli(["verify-proof", tamperedIncPath, "--json"], capTamperedInc.io)).toBe(1);
+      expect(JSON.parse(capTamperedInc.getStdout()).Verified).toBe(false);
+
+      // Verify consistency proof offline
+      const capVerCons = captureIo();
+      expect(await runCli(["verify-proof", consOutPath, "--json"], capVerCons.io)).toBe(0);
+      expect(JSON.parse(capVerCons.getStdout())).toEqual({
+        Command: "verify-proof",
+        Type: "consistency",
+        Verified: true,
+        OldSize: oldSize,
+        NewSize: newSize,
+        OldRoot: roots[2],
+        NewRoot: roots[6],
+      });
+
+      // Wrong --new-root -> exit 1 & Verified: false
+      const capVerConsBad = captureIo();
+      expect(
+        await runCli(
+          ["verify-proof", consOutPath, "--old-root", roots[2], "--new-root", wrongRoot, "--json"],
+          capVerConsBad.io,
+        ),
+      ).toBe(1);
+      expect(JSON.parse(capVerConsBad.getStdout()).Verified).toBe(false);
+
+      // prove on missing dir fails read-only without creating it (exit 1)
+      const missingDir = path.join(tmp, "missing-log");
+      expect(await runCli(["prove", missingDir, "--leaf", "0"], captureIo().io)).toBe(1);
+      expect(fs.existsSync(missingDir)).toBe(false);
+
+      // Usage errors return exit 2
+      expect(await runCli(["prove"], captureIo().io)).toBe(2);
+      expect(await runCli(["verify-proof"], captureIo().io)).toBe(2);
+      expect(await runCli(["prove", tmp, "--consistency"], captureIo().io)).toBe(2);
+      expect(await runCli(["verify-proof", path.join(tmp, "nonexistent.json")], captureIo().io)).toBe(1);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

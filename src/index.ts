@@ -23,6 +23,7 @@ export type {
 export { MerkleMountainRange } from "./core/mmr.js";
 export { DefaultFrameFormat, FrameFormat } from "./core/frameFormat.js";
 
+export { DirectoryWriterLock } from "./node/fileLock.js";
 export { FileMmrStore } from "./node/fileMmrStore.js";
 export { type Logger, ReplayProtectionStore } from "./core/replayProtectionStore.js";
 export { type LogEntry, SecureLog, type SecureLogOpenOptions } from "./core/secureLog.js";

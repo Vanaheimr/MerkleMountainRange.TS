@@ -121,3 +121,48 @@ export interface CheckVectorsJsonResult {
   ChecksRun: number;
   Failures: string[];
 }
+
+export interface InclusionProofJson {
+  Format: "VHRPRF01";
+  Type: "inclusion";
+  LeafIndex: number;
+  LeafPosition: number;
+  MmrSize: number;
+  Root: string;
+  LeafHash: string;
+  Path: string[];
+  Peaks: string[];
+  PeakIndex: number;
+}
+
+export interface ConsistencyProofJson {
+  Format: "VHRPRF01";
+  Type: "consistency";
+  OldSize: number;
+  NewSize: number;
+  OldRoot: string;
+  NewRoot: string;
+  OldPeaks: string[];
+  NewPeaks: string[];
+  ClimbHashes: string[];
+}
+
+export interface VerifyInclusionProofJsonResult {
+  Command: "verify-proof";
+  Type: "inclusion";
+  Verified: boolean;
+  LeafIndex: number;
+  LeafPosition: number;
+  MmrSize: number;
+  ExpectedRoot: string;
+}
+
+export interface VerifyConsistencyProofJsonResult {
+  Command: "verify-proof";
+  Type: "consistency";
+  Verified: boolean;
+  OldSize: number;
+  NewSize: number;
+  OldRoot: string;
+  NewRoot: string;
+}

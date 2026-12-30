@@ -10,10 +10,12 @@ import {
   runErs,
   runInfo,
   runKeygen,
+  runProve,
   runSelfTest,
   runSign,
   runVerify,
   runVerifyChain,
+  runVerifyProof,
   runVerifySnapshot,
 } from "./commands.js";
 
@@ -31,6 +33,14 @@ Subcommands:
 
   append DIR --data UTF8 [--producer ID --seq INT64] [--json]
                            append an entry to the log
+
+  prove DIR --leaf INDEX [--at-size SIZE] [--out FILE] [--json]
+  prove DIR --consistency --from-size OLD_SIZE [--to-size NEW_SIZE]
+            [--out FILE] [--json]
+                           generate a VHRPRF01 inclusion or consistency proof (read-only)
+
+  verify-proof PROOF.json [--root HEX] [--old-root HEX] [--new-root HEX] [--json]
+                           verify a VHRPRF01 inclusion or consistency proof offline
 
   verify DIR [--recover] [--snapshot FILE] [--public-key PEM]
              [--tsa-trust PEM] [--signer-trust PEM] [--check-revocation]
@@ -99,6 +109,10 @@ export async function runCli(
         return runInfo(subArgs, io);
       case "append":
         return runAppend(subArgs, io);
+      case "prove":
+        return runProve(subArgs, io);
+      case "verify-proof":
+        return runVerifyProof(subArgs, io);
       case "verify":
         return runVerify(subArgs, io);
       case "verify-chain":

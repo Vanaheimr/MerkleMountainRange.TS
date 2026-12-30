@@ -3,6 +3,7 @@ const BOOLEAN_FLAGS = new Set([
   "--quiet",
   "--verbose",
   "--recover",
+  "--consistency",
   "--check-revocation",
   "--standard-attrs",
   "--help",

@@ -8,7 +8,7 @@ import { MerkleMountainRange } from "../core/mmr.js";
 import { MmrPosition } from "../core/mmrPosition.js";
 import { RotatingSecureLog, SegmentGenesisAnchor } from "../core/rotatingSecureLog.js";
 import { SecureLog } from "../core/secureLog.js";
-import { InMemoryMmrStore, NotSupportedError } from "../core/store.js";
+import { InMemoryMmrStore, InvalidDataError, NotSupportedError } from "../core/store.js";
 import { FileMmrStore } from "../node/fileMmrStore.js";
 import {
   buildNodeStandardAttributes,
@@ -44,10 +44,14 @@ import {
 import {
   type AppendJsonResult,
   type CheckVectorsJsonResult,
+  type ConsistencyProofJson,
   type ErsVerifyJsonResult,
+  type InclusionProofJson,
   type InfoJsonResult,
   type SnapshotCheckJson,
   type VerifyChainJsonResult,
+  type VerifyConsistencyProofJsonResult,
+  type VerifyInclusionProofJsonResult,
   type VerifyJsonResult,
   type VerifySnapshotJsonResult,
   writeJson,
@@ -297,6 +301,283 @@ export function runVerify(args: string[], io: CliIo = defaultIo): number {
   } finally {
     log.close();
   }
+}
+
+function parseHexBytes(raw: string, label: string, fromCliArg: boolean): Uint8Array {
+  const cleaned = raw.trim();
+  if (cleaned.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(cleaned)) {
+    const msg = `Invalid hex string for ${label}: '${raw}'`;
+    throw fromCliArg ? new CliArgError(msg) : new InvalidDataError(msg);
+  }
+  return new Uint8Array(Buffer.from(cleaned, "hex"));
+}
+
+function parseProofInt(value: unknown, field: string): bigint {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new InvalidDataError(`Invalid or missing non-negative integer field '${field}' in proof JSON.`);
+  }
+  return BigInt(value);
+}
+
+function parseProofHexArray(value: unknown, field: string): Uint8Array[] {
+  if (!Array.isArray(value)) {
+    throw new InvalidDataError(`Invalid or missing array field '${field}' in proof JSON.`);
+  }
+  return value.map((item, idx) => {
+    if (typeof item !== "string") {
+      throw new InvalidDataError(`Expected hex string at '${field}[${idx}]' in proof JSON.`);
+    }
+    return parseHexBytes(item, `${field}[${idx}]`, false);
+  });
+}
+
+export function runProve(args: string[], io: CliIo = defaultIo): number {
+  const dir = positional(args, 0);
+  if (!dir) {
+    io.stderr.write(
+      "Usage:\n" +
+        "  vmmr prove DIR --leaf INDEX [--at-size SIZE] [--out FILE] [--json]\n" +
+        "  vmmr prove DIR --consistency --from-size OLD_SIZE [--to-size NEW_SIZE] [--out FILE] [--json]\n",
+    );
+    return 2;
+  }
+
+  const isConsistency = hasFlag(args, "--consistency");
+  const outPath = getOption(args, "--out");
+  const json = hasFlag(args, "--json");
+
+  let leafIndex: bigint | undefined;
+  let atSize: bigint | undefined;
+  let fromSize: bigint | undefined;
+  let toSize: bigint | undefined;
+
+  if (isConsistency) {
+    if (getOption(args, "--leaf") !== undefined || getOption(args, "--at-size") !== undefined) {
+      throw new CliArgError("--consistency cannot be combined with --leaf or --at-size");
+    }
+    fromSize = parseInt64(requiredOption(args, "--from-size"), "--from-size");
+    if (fromSize < 0n) throw new CliArgError("--from-size must be >= 0");
+    const toSizeRaw = getOption(args, "--to-size");
+    if (toSizeRaw !== undefined) {
+      toSize = parseInt64(toSizeRaw, "--to-size");
+      if (toSize < 0n) throw new CliArgError("--to-size must be >= 0");
+    }
+  } else {
+    if (getOption(args, "--from-size") !== undefined || getOption(args, "--to-size") !== undefined) {
+      throw new CliArgError("--from-size and --to-size require --consistency");
+    }
+    leafIndex = parseInt64(requiredOption(args, "--leaf"), "--leaf");
+    if (leafIndex < 0n) throw new CliArgError("--leaf must be >= 0");
+    const atSizeRaw = getOption(args, "--at-size");
+    if (atSizeRaw !== undefined) {
+      atSize = parseInt64(atSizeRaw, "--at-size");
+      if (atSize < 0n) throw new CliArgError("--at-size must be >= 0");
+    }
+  }
+
+  const log = SecureLog.openReadOnly(dir);
+  try {
+    let doc: InclusionProofJson | ConsistencyProofJson;
+    if (isConsistency) {
+      const targetNewSize = toSize ?? log.mmrSize;
+      const proof = log.createConsistencyProof(fromSize!, targetNewSize);
+      const oldRoot = log.computeRoot(proof.oldSize);
+      const newRoot = log.computeRoot(proof.newSize);
+      doc = {
+        Format: "VHRPRF01",
+        Type: "consistency",
+        OldSize: Number(proof.oldSize),
+        NewSize: Number(proof.newSize),
+        OldRoot: toHexUpper(oldRoot),
+        NewRoot: toHexUpper(newRoot),
+        OldPeaks: proof.oldPeaks.map(toHexUpper),
+        NewPeaks: proof.newPeaks.map(toHexUpper),
+        ClimbHashes: proof.climbHashes.map(toHexUpper),
+      };
+    } else {
+      const targetSize = atSize ?? log.mmrSize;
+      const proof = log.createInclusionProof(leafIndex!, targetSize);
+      const root = log.computeRoot(proof.mmrSize);
+      doc = {
+        Format: "VHRPRF01",
+        Type: "inclusion",
+        LeafIndex: Number(proof.leafIndex),
+        LeafPosition: Number(proof.leafPosition),
+        MmrSize: Number(proof.mmrSize),
+        Root: toHexUpper(root),
+        LeafHash: toHexUpper(proof.leafHash),
+        Path: proof.path.map(toHexUpper),
+        Peaks: proof.peaks.map(toHexUpper),
+        PeakIndex: proof.peakIndex,
+      };
+    }
+
+    if (outPath) {
+      fs.writeFileSync(outPath, JSON.stringify(doc, null, 2) + "\n", "utf8");
+      if (json) {
+        writeJson(doc, io.stdout);
+      } else {
+        logInfo(args, io, `Wrote ${doc.Type} proof to ${outPath}`);
+      }
+    } else {
+      writeJson(doc, io.stdout);
+    }
+
+    return 0;
+  } finally {
+    log.close();
+  }
+}
+
+export function runVerifyProof(args: string[], io: CliIo = defaultIo): number {
+  const proofPath = positional(args, 0);
+  if (!proofPath) {
+    io.stderr.write(
+      "Usage: vmmr verify-proof PROOF.json [--root HEX] [--old-root HEX] [--new-root HEX] [--json]\n",
+    );
+    return 2;
+  }
+
+  const rootArg = getOption(args, "--root");
+  const oldRootArg = getOption(args, "--old-root");
+  const newRootArg = getOption(args, "--new-root");
+  const json = hasFlag(args, "--json");
+
+  const rawText = fs.readFileSync(proofPath, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new InvalidDataError(`Invalid proof JSON: ${(err as Error).message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new InvalidDataError("Proof JSON must be an object.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.Format !== "VHRPRF01") {
+    throw new InvalidDataError(`Unsupported or missing proof Format: '${String(obj.Format)}'`);
+  }
+
+  const hasher = new Sha256MmrHasher();
+
+  if (obj.Type === "inclusion") {
+    const leafIndex = parseProofInt(obj.LeafIndex, "LeafIndex");
+    const leafPosition = parseProofInt(obj.LeafPosition, "LeafPosition");
+    const mmrSize = parseProofInt(obj.MmrSize, "MmrSize");
+    if (typeof obj.PeakIndex !== "number" || !Number.isInteger(obj.PeakIndex) || obj.PeakIndex < 0) {
+      throw new InvalidDataError("Invalid or missing non-negative integer field 'PeakIndex' in proof JSON.");
+    }
+    if (typeof obj.LeafHash !== "string") {
+      throw new InvalidDataError("Missing 'LeafHash' string in inclusion proof JSON.");
+    }
+    const leafHash = parseHexBytes(obj.LeafHash, "LeafHash", false);
+    const pathHashes = parseProofHexArray(obj.Path, "Path");
+    const peaks = parseProofHexArray(obj.Peaks, "Peaks");
+
+    let expectedRoot: Uint8Array;
+    if (rootArg !== undefined) {
+      expectedRoot = parseHexBytes(rootArg, "--root", true);
+    } else if (typeof obj.Root === "string") {
+      expectedRoot = parseHexBytes(obj.Root, "Root", false);
+    } else {
+      throw new InvalidDataError("Inclusion proof JSON missing 'Root' and no --root provided.");
+    }
+
+    const verified = MerkleMountainRange.verifyInclusionProof(
+      hasher,
+      {
+        leafIndex,
+        leafPosition,
+        mmrSize,
+        leafHash,
+        path: pathHashes,
+        peaks,
+        peakIndex: obj.PeakIndex,
+      },
+      expectedRoot,
+    );
+
+    if (json) {
+      const res: VerifyInclusionProofJsonResult = {
+        Command: "verify-proof",
+        Type: "inclusion",
+        Verified: verified,
+        LeafIndex: Number(leafIndex),
+        LeafPosition: Number(leafPosition),
+        MmrSize: Number(mmrSize),
+        ExpectedRoot: toHexUpper(expectedRoot),
+      };
+      writeJson(res, io.stdout);
+    } else {
+      logInfo(
+        args,
+        io,
+        `Inclusion proof (leaf=${leafIndex}, pos=${leafPosition}, size=${mmrSize}): ${verified ? "VERIFIED OK" : "VERIFICATION FAILED"}`,
+      );
+    }
+    return verified ? 0 : 1;
+  }
+
+  if (obj.Type === "consistency") {
+    const oldSize = parseProofInt(obj.OldSize, "OldSize");
+    const newSize = parseProofInt(obj.NewSize, "NewSize");
+    const oldPeaks = parseProofHexArray(obj.OldPeaks, "OldPeaks");
+    const newPeaks = parseProofHexArray(obj.NewPeaks, "NewPeaks");
+    const climbHashes = parseProofHexArray(obj.ClimbHashes, "ClimbHashes");
+
+    let expectedOldRoot: Uint8Array;
+    if (oldRootArg !== undefined) {
+      expectedOldRoot = parseHexBytes(oldRootArg, "--old-root", true);
+    } else if (typeof obj.OldRoot === "string") {
+      expectedOldRoot = parseHexBytes(obj.OldRoot, "OldRoot", false);
+    } else {
+      throw new InvalidDataError("Consistency proof JSON missing 'OldRoot' and no --old-root provided.");
+    }
+
+    let expectedNewRoot: Uint8Array;
+    if (newRootArg !== undefined) {
+      expectedNewRoot = parseHexBytes(newRootArg, "--new-root", true);
+    } else if (typeof obj.NewRoot === "string") {
+      expectedNewRoot = parseHexBytes(obj.NewRoot, "NewRoot", false);
+    } else {
+      throw new InvalidDataError("Consistency proof JSON missing 'NewRoot' and no --new-root provided.");
+    }
+
+    const verified = MerkleMountainRange.verifyConsistencyProof(
+      hasher,
+      {
+        oldSize,
+        newSize,
+        oldPeaks,
+        newPeaks,
+        climbHashes,
+      },
+      expectedOldRoot,
+      expectedNewRoot,
+    );
+
+    if (json) {
+      const res: VerifyConsistencyProofJsonResult = {
+        Command: "verify-proof",
+        Type: "consistency",
+        Verified: verified,
+        OldSize: Number(oldSize),
+        NewSize: Number(newSize),
+        OldRoot: toHexUpper(expectedOldRoot),
+        NewRoot: toHexUpper(expectedNewRoot),
+      };
+      writeJson(res, io.stdout);
+    } else {
+      logInfo(
+        args,
+        io,
+        `Consistency proof (${oldSize} -> ${newSize}): ${verified ? "VERIFIED OK" : "VERIFICATION FAILED"}`,
+      );
+    }
+    return verified ? 0 : 1;
+  }
+
+  throw new InvalidDataError(`Unknown proof Type: '${String(obj.Type)}'`);
 }
 
 export function runVerifyChain(args: string[], io: CliIo = defaultIo): number {

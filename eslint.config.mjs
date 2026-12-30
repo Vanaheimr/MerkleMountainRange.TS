@@ -40,7 +40,22 @@ export default tseslint.config(
     },
   },
   {
-    files: ["eslint.config.mjs", "vitest.config.ts", "tsup.config.ts"],
+    files: ["eslint.config.mjs", "vitest.config.ts", "tsup.config.ts", "tests/browser-e2e.mjs"],
     ...tseslint.configs.disableTypeChecked,
+  },
+  {
+    files: ["tests/browser-e2e.mjs"],
+    languageOptions: {
+      globals: {
+        Buffer: "readonly",
+        URL: "readonly",
+        console: "readonly",
+        crypto: "readonly",
+        process: "readonly",
+        window: "readonly",
+        TextEncoder: "readonly",
+        TextDecoder: "readonly",
+      },
+    },
   },
 );

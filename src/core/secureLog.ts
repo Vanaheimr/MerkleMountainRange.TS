@@ -13,6 +13,7 @@ import type {
 } from "./proofs.js";
 import { type Logger, ReplayProtectionStore } from "./replayProtectionStore.js";
 import { InvalidDataError } from "./store.js";
+import { DirectoryWriterLock } from "../node/fileLock.js";
 import {
   FileMmrStore,
   readExact,
@@ -60,6 +61,7 @@ export class SecureLog {
   private readonly producersIdxPath: string;
   private readonly maxReplayEntries: number;
   private readonly logger?: Logger;
+  private readonly writerLock: DirectoryWriterLock | null;
   private replay?: ReplayProtectionStore;
   private logLen: number;
   private idxLen: number;
@@ -117,6 +119,7 @@ export class SecureLog {
         path.join(directory, "producers.idx"),
         options.maxReplayEntries ?? 0,
         true,
+        null,
         options.logger,
       );
     } catch (err) {
@@ -147,146 +150,169 @@ export class SecureLog {
 
     fs.mkdirSync(directory, { recursive: true });
 
+    const writerLock = DirectoryWriterLock.acquire(directory);
     const actualHasher = options.hasher ?? new Sha256MmrHasher();
-    const store = FileMmrStore.open(path.join(directory, "mmr.dat"), actualHasher.hashSize);
-    const flags = fs.constants.O_RDWR | fs.constants.O_CREAT;
-    const logFd = fs.openSync(path.join(directory, "log.dat"), flags, 0o666);
-    const idxFd = fs.openSync(path.join(directory, "log.idx"), flags, 0o666);
+    let store: FileMmrStore | null = null;
+    let logFd = -1;
+    let idxFd = -1;
 
-    let actualFormat: FrameFormat;
-    let firstFrameOffset: number;
     try {
+      store = FileMmrStore.open(path.join(directory, "mmr.dat"), actualHasher.hashSize);
+      const flags = fs.constants.O_RDWR | fs.constants.O_CREAT;
+      logFd = fs.openSync(path.join(directory, "log.dat"), flags, 0o666);
+      idxFd = fs.openSync(path.join(directory, "log.idx"), flags, 0o666);
+
       const detected = initOrDetectFormat(logFd, options.frameFormat);
-      actualFormat = detected.format;
-      firstFrameOffset = detected.firstFrameOffset;
+      const actualFormat = detected.format;
+      const firstFrameOffset = detected.firstFrameOffset;
+
+      const producersIdxPath = path.join(directory, "producers.idx");
+      const logger = options.logger;
+
+      // 3-file power-loss recovery across log.dat, log.idx, mmr.dat (+ producers.idx)
+      const mmrLeafCount = MmrPosition.sizeToLeafCount(store.size);
+      let idxBytes = fs.fstatSync(idxFd).size;
+      const idxRemainder = idxBytes % 8;
+      if (idxRemainder !== 0) {
+        const aligned = idxBytes - idxRemainder;
+        logger?.warn?.(
+          `SecureLog recovery (${directory}): truncating partial log.idx tail from ${idxBytes} to ${aligned} bytes.`,
+        );
+        fs.ftruncateSync(idxFd, aligned);
+        fs.fsyncSync(idxFd);
+        idxBytes = aligned;
+      }
+
+      const idxLeafCount = BigInt(idxBytes / 8);
+      let consistentCount = mmrLeafCount < idxLeafCount ? mmrLeafCount : idxLeafCount;
+      let logLen = fs.fstatSync(logFd).size;
+
+      const offsetBuf = Buffer.allocUnsafe(8);
+      const headerSize = actualFormat.headerSize;
+      const hdrBuf = Buffer.allocUnsafe(headerSize);
+      let expectedLogEnd = firstFrameOffset;
+
+      while (consistentCount > 0n) {
+        const idxPos = toSafeFileOffset((consistentCount - 1n) * 8n, "log.idx offset");
+        readExact(idxFd, offsetBuf, idxPos);
+        const lastOffsetBig = offsetBuf.readBigInt64BE(0);
+        if (lastOffsetBig < BigInt(firstFrameOffset) || lastOffsetBig > BigInt(logLen - headerSize)) {
+          logger?.warn?.(
+            `SecureLog recovery (${directory}): rolling back uncommitted entry ${consistentCount - 1n} (offset ${lastOffsetBig} beyond log.dat length ${logLen}).`,
+          );
+          consistentCount -= 1n;
+          continue;
+        }
+
+        const lastOffset = toSafeFileOffset(lastOffsetBig, "log.dat frame offset");
+        readExact(logFd, hdrBuf, lastOffset);
+        let payloadLength: number;
+        try {
+          payloadLength = actualFormat.decodeHeader(hdrBuf).payloadLength;
+        } catch {
+          logger?.warn?.(
+            `SecureLog recovery (${directory}): rolling back entry ${consistentCount - 1n} with corrupted frame header.`,
+          );
+          consistentCount -= 1n;
+          continue;
+        }
+
+        const frameEndBig = lastOffsetBig + BigInt(headerSize) + BigInt(payloadLength);
+        if (payloadLength < 0 || frameEndBig > BigInt(logLen)) {
+          logger?.warn?.(
+            `SecureLog recovery (${directory}): rolling back truncated entry ${consistentCount - 1n} (frame end ${frameEndBig} exceeds log.dat length ${logLen}).`,
+          );
+          consistentCount -= 1n;
+          continue;
+        }
+
+        expectedLogEnd = toSafeFileOffset(frameEndBig, "log.dat end offset");
+        break;
+      }
+
+      if (consistentCount === 0n) {
+        expectedLogEnd = firstFrameOffset;
+      }
+
+      const rolledBack = consistentCount < mmrLeafCount || consistentCount < idxLeafCount;
+
+      if (consistentCount < mmrLeafCount) {
+        const targetMmrSize = MmrPosition.leafCountToSize(consistentCount);
+        logger?.warn?.(
+          `SecureLog recovery (${directory}): truncating mmr.dat from ${mmrLeafCount} leaves (${store.size} nodes) to ${consistentCount} leaves (${targetMmrSize} nodes).`,
+        );
+        store.truncate(targetMmrSize);
+      }
+
+      const expectedIdxLen = toSafeFileOffset(consistentCount * 8n, "log.idx length");
+      if (idxBytes !== expectedIdxLen) {
+        logger?.warn?.(
+          `SecureLog recovery (${directory}): truncating log.idx from ${idxBytes} to ${expectedIdxLen} bytes.`,
+        );
+        fs.ftruncateSync(idxFd, expectedIdxLen);
+        fs.fsyncSync(idxFd);
+        idxBytes = expectedIdxLen;
+      }
+
+      if (logLen > expectedLogEnd) {
+        logger?.warn?.(
+          `SecureLog recovery (${directory}): truncating uncommitted log.dat tail from ${logLen} to ${expectedLogEnd} bytes.`,
+        );
+        fs.ftruncateSync(logFd, expectedLogEnd);
+        fs.fsyncSync(logFd);
+        logLen = expectedLogEnd;
+      }
+
+      if (rolledBack && fs.existsSync(producersIdxPath)) {
+        const replayCleanup = ReplayProtectionStore.open(producersIdxPath, maxReplayEntries, logger);
+        try {
+          replayCleanup.pruneLeafIndicesAtOrAbove(consistentCount);
+        } finally {
+          replayCleanup.close();
+        }
+      }
+
+      const mmr = new MerkleMountainRange(store, actualHasher);
+      return new SecureLog(
+        logFd,
+        idxFd,
+        logLen,
+        idxBytes,
+        mmr,
+        options.timestampSource,
+        actualFormat,
+        firstFrameOffset,
+        producersIdxPath,
+        maxReplayEntries,
+        false,
+        writerLock,
+        logger,
+      );
     } catch (err) {
-      fs.closeSync(logFd);
-      fs.closeSync(idxFd);
-      store.close();
+      if (logFd >= 0) {
+        try {
+          fs.closeSync(logFd);
+        } catch {
+          // ignore
+        }
+      }
+      if (idxFd >= 0) {
+        try {
+          fs.closeSync(idxFd);
+        } catch {
+          // ignore
+        }
+      }
+      if (store) {
+        try {
+          store.close();
+        } catch {
+          // ignore
+        }
+      }
+      writerLock.release();
       throw err;
     }
-
-    const producersIdxPath = path.join(directory, "producers.idx");
-    const logger = options.logger;
-
-    // 3-file power-loss recovery across log.dat, log.idx, mmr.dat (+ producers.idx)
-    const mmrLeafCount = MmrPosition.sizeToLeafCount(store.size);
-    let idxBytes = fs.fstatSync(idxFd).size;
-    const idxRemainder = idxBytes % 8;
-    if (idxRemainder !== 0) {
-      const aligned = idxBytes - idxRemainder;
-      logger?.warn?.(
-        `SecureLog recovery (${directory}): truncating partial log.idx tail from ${idxBytes} to ${aligned} bytes.`,
-      );
-      fs.ftruncateSync(idxFd, aligned);
-      fs.fsyncSync(idxFd);
-      idxBytes = aligned;
-    }
-
-    const idxLeafCount = BigInt(idxBytes / 8);
-    let consistentCount = mmrLeafCount < idxLeafCount ? mmrLeafCount : idxLeafCount;
-    let logLen = fs.fstatSync(logFd).size;
-
-    const offsetBuf = Buffer.allocUnsafe(8);
-    const headerSize = actualFormat.headerSize;
-    const hdrBuf = Buffer.allocUnsafe(headerSize);
-    let expectedLogEnd = firstFrameOffset;
-
-    while (consistentCount > 0n) {
-      const idxPos = toSafeFileOffset((consistentCount - 1n) * 8n, "log.idx offset");
-      readExact(idxFd, offsetBuf, idxPos);
-      const lastOffsetBig = offsetBuf.readBigInt64BE(0);
-      if (lastOffsetBig < BigInt(firstFrameOffset) || lastOffsetBig > BigInt(logLen - headerSize)) {
-        logger?.warn?.(
-          `SecureLog recovery (${directory}): rolling back uncommitted entry ${consistentCount - 1n} (offset ${lastOffsetBig} beyond log.dat length ${logLen}).`,
-        );
-        consistentCount -= 1n;
-        continue;
-      }
-
-      const lastOffset = toSafeFileOffset(lastOffsetBig, "log.dat frame offset");
-      readExact(logFd, hdrBuf, lastOffset);
-      let payloadLength: number;
-      try {
-        payloadLength = actualFormat.decodeHeader(hdrBuf).payloadLength;
-      } catch {
-        logger?.warn?.(
-          `SecureLog recovery (${directory}): rolling back entry ${consistentCount - 1n} with corrupted frame header.`,
-        );
-        consistentCount -= 1n;
-        continue;
-      }
-
-      const frameEndBig = lastOffsetBig + BigInt(headerSize) + BigInt(payloadLength);
-      if (payloadLength < 0 || frameEndBig > BigInt(logLen)) {
-        logger?.warn?.(
-          `SecureLog recovery (${directory}): rolling back truncated entry ${consistentCount - 1n} (frame end ${frameEndBig} exceeds log.dat length ${logLen}).`,
-        );
-        consistentCount -= 1n;
-        continue;
-      }
-
-      expectedLogEnd = toSafeFileOffset(frameEndBig, "log.dat end offset");
-      break;
-    }
-
-    if (consistentCount === 0n) {
-      expectedLogEnd = firstFrameOffset;
-    }
-
-    const rolledBack = consistentCount < mmrLeafCount || consistentCount < idxLeafCount;
-
-    if (consistentCount < mmrLeafCount) {
-      const targetMmrSize = MmrPosition.leafCountToSize(consistentCount);
-      logger?.warn?.(
-        `SecureLog recovery (${directory}): truncating mmr.dat from ${mmrLeafCount} leaves (${store.size} nodes) to ${consistentCount} leaves (${targetMmrSize} nodes).`,
-      );
-      store.truncate(targetMmrSize);
-    }
-
-    const expectedIdxLen = toSafeFileOffset(consistentCount * 8n, "log.idx length");
-    if (idxBytes !== expectedIdxLen) {
-      logger?.warn?.(
-        `SecureLog recovery (${directory}): truncating log.idx from ${idxBytes} to ${expectedIdxLen} bytes.`,
-      );
-      fs.ftruncateSync(idxFd, expectedIdxLen);
-      fs.fsyncSync(idxFd);
-      idxBytes = expectedIdxLen;
-    }
-
-    if (logLen > expectedLogEnd) {
-      logger?.warn?.(
-        `SecureLog recovery (${directory}): truncating uncommitted log.dat tail from ${logLen} to ${expectedLogEnd} bytes.`,
-      );
-      fs.ftruncateSync(logFd, expectedLogEnd);
-      fs.fsyncSync(logFd);
-      logLen = expectedLogEnd;
-    }
-
-    if (rolledBack && fs.existsSync(producersIdxPath)) {
-      const replayCleanup = ReplayProtectionStore.open(producersIdxPath, maxReplayEntries, logger);
-      try {
-        replayCleanup.pruneLeafIndicesAtOrAbove(consistentCount);
-      } finally {
-        replayCleanup.close();
-      }
-    }
-
-    const mmr = new MerkleMountainRange(store, actualHasher);
-    return new SecureLog(
-      logFd,
-      idxFd,
-      logLen,
-      idxBytes,
-      mmr,
-      options.timestampSource,
-      actualFormat,
-      firstFrameOffset,
-      producersIdxPath,
-      maxReplayEntries,
-      false,
-      logger,
-    );
   }
 
   private constructor(
@@ -301,6 +327,7 @@ export class SecureLog {
     producersIdxPath: string,
     maxReplayEntries: number,
     readOnly: boolean,
+    writerLock: DirectoryWriterLock | null,
     logger?: Logger,
   ) {
     this.logFd = logFd;
@@ -313,6 +340,7 @@ export class SecureLog {
     this.producersIdxPath = producersIdxPath;
     this.maxReplayEntries = maxReplayEntries;
     this.readOnly = readOnly;
+    this.writerLock = writerLock;
     this.logger = logger;
     this.timestampSource = timestampSource ?? (() => BigInt(Date.now()) * 1000n);
   }
@@ -458,16 +486,16 @@ export class SecureLog {
     return fixedTimeEquals(expectedHash, storedHash);
   }
 
-  createInclusionProof(index: bigint): MmrInclusionProof {
-    return this.mmr.createInclusionProof(index);
+  createInclusionProof(index: bigint, mmrSize?: bigint): MmrInclusionProof {
+    return this.mmr.createInclusionProof(index, mmrSize);
   }
 
-  createConsistencyProof(oldSize: bigint): MmrConsistencyProof {
-    return this.mmr.createConsistencyProof(oldSize);
+  createConsistencyProof(oldSize: bigint, newSize?: bigint): MmrConsistencyProof {
+    return this.mmr.createConsistencyProof(oldSize, newSize);
   }
 
-  computeRoot(): Uint8Array {
-    return this.mmr.computeRoot();
+  computeRoot(mmrSize?: bigint): Uint8Array {
+    return this.mmr.computeRoot(mmrSize);
   }
 
   currentSnapshot(): Snapshot {
@@ -481,10 +509,14 @@ export class SecureLog {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.replay?.close();
-    this.mmr.close();
-    fs.closeSync(this.logFd);
-    fs.closeSync(this.idxFd);
+    try {
+      this.replay?.close();
+      this.mmr.close();
+      fs.closeSync(this.logFd);
+      fs.closeSync(this.idxFd);
+    } finally {
+      this.writerLock?.release();
+    }
   }
 
   private ensureWritable(): void {
