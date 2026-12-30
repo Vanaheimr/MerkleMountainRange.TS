@@ -28,7 +28,7 @@
     "selftest": "npm run build && node dist/src/cli/main.js selftest"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=20.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
@@ -46,5 +46,10 @@
     "rfc3161",
     "rfc4998",
     "ocpp"
-  ]
+  ],
+  "dependencies": {
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1",
+    "@noble/post-quantum": "^0.8.2"
+  }
 }

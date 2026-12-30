@@ -1,5 +1,5 @@
-import type { X509Certificate } from "node:crypto";
 import fs from "node:fs";
+import type { ParsedX509Certificate } from "../x509.js";
 import { fixedTimeEquals } from "../../core/hasher.js";
 import { InvalidDataError } from "../../core/store.js";
 import {
@@ -47,8 +47,8 @@ export interface ArchiveTimeStampChain {
 }
 
 export interface ErsVerifyOptions {
-  readonly trustAnchors?: X509Certificate[] | null;
-  readonly extraCandidates?: X509Certificate[] | null;
+  readonly trustAnchors?: ParsedX509Certificate[] | null;
+  readonly extraCandidates?: ParsedX509Certificate[] | null;
   readonly checkRevocation?: boolean;
 }
 
@@ -303,7 +303,7 @@ export class EvidenceRecord {
 
         prevTimestamp = ts;
         prevSignerNotAfter = tsaRes.signerCertificate
-          ? new Date(tsaRes.signerCertificate.validTo)
+          ? tsaRes.signerCertificate.validTo
           : null;
       }
     }

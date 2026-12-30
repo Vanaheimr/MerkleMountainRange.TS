@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { sha256, sha384, sha512 } from "@noble/hashes/sha2.js";
+import { sha3_256, sha3_384, sha3_512 } from "@noble/hashes/sha3.js";
 
 /**
  * Supported signature algorithms with canonical names and OIDs.
@@ -27,6 +28,7 @@ export enum SignatureAlgorithm {
 
 export enum PqcBackend {
   Auto = "auto",
+  Noble = "noble",
   Native = "native",
   BouncyCastle = "bouncycastle",
 }
@@ -104,25 +106,22 @@ export function parseHashName(name: string): HashAlgorithmName {
   }
 }
 
-export function nodeHashName(alg: HashAlgorithmName): string {
+/** Computes a cryptographic hash using `@noble/hashes` (works in Node & browsers). */
+export function hashData(data: Uint8Array, alg: HashAlgorithmName): Uint8Array {
   switch (alg) {
     case "SHA256":
-      return "sha256";
+      return sha256(data);
     case "SHA384":
-      return "sha384";
+      return sha384(data);
     case "SHA512":
-      return "sha512";
+      return sha512(data);
     case "SHA3-256":
-      return "sha3-256";
+      return sha3_256(data);
     case "SHA3-384":
-      return "sha3-384";
+      return sha3_384(data);
     case "SHA3-512":
-      return "sha3-512";
+      return sha3_512(data);
   }
-}
-
-export function hashData(data: Uint8Array, alg: HashAlgorithmName): Uint8Array {
-  return new Uint8Array(createHash(nodeHashName(alg)).update(data).digest());
 }
 
 export class SignatureAlgorithmInfo {
@@ -251,8 +250,9 @@ export class SignatureAlgorithmInfo {
     switch (name.trim().toLowerCase()) {
       case "auto":
         return PqcBackend.Auto;
+      case "noble":
+        return PqcBackend.Noble;
       case "native":
-      case "openssl":
       case "node":
         return PqcBackend.Native;
       case "bc":
@@ -260,7 +260,7 @@ export class SignatureAlgorithmInfo {
         return PqcBackend.BouncyCastle;
       default:
         throw new Error(
-          `Unknown PQC backend: ${name} (expected: auto | native | bouncycastle)`,
+          `Unknown PQC backend: ${name} (expected: auto | noble | native | bouncycastle)`,
         );
     }
   }

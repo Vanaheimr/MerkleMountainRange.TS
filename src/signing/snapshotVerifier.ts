@@ -1,16 +1,21 @@
-import { X509Certificate } from "node:crypto";
-import { type LocalVerifier, NodeCryptoLocalVerifier } from "./localSigner.js";
-import { Rfc3161TimestampClient, validateCertificateChain } from "./rfc3161.js";
-import { type HashAlgorithmName, SignatureAlgorithmInfo } from "./signatureAlgorithm.js";
+import type { LocalVerifier } from "./localSigner.js";
+import { Rfc3161TimestampClient } from "./rfc3161.js";
+import type { HashAlgorithmName } from "./signatureAlgorithm.js";
 import type { SignedSnapshot } from "./signedSnapshot.js";
+import {
+  type ParsedX509Certificate,
+  parseX509Certificate,
+  validateCertificateChain,
+  verifySignatureWithSpki,
+} from "./x509.js";
 
 export interface VerifyOptions {
   tsaHashAlgorithm?: HashAlgorithmName | null;
-  tsaTrustAnchors?: X509Certificate[] | null;
-  tsaExtraCandidates?: X509Certificate[] | null;
+  tsaTrustAnchors?: ParsedX509Certificate[] | null;
+  tsaExtraCandidates?: ParsedX509Certificate[] | null;
   checkTsaRevocation?: boolean;
-  signerTrustAnchors?: X509Certificate[] | null;
-  signerExtraCandidates?: X509Certificate[] | null;
+  signerTrustAnchors?: ParsedX509Certificate[] | null;
+  signerExtraCandidates?: ParsedX509Certificate[] | null;
   checkSignerRevocation?: boolean;
 }
 
@@ -19,7 +24,7 @@ export interface VerificationResult {
   readonly rfc3161TokenPresent: boolean;
   readonly rfc3161TokenValid: boolean;
   readonly rfc3161Timestamp: Date | null;
-  readonly rfc3161Signer: X509Certificate | null;
+  readonly rfc3161Signer: ParsedX509Certificate | null;
   readonly signerCertificatePresent: boolean;
   readonly signerCertificateValidAtSignTime: boolean;
   readonly signerCertificateTrusted: boolean;
@@ -54,7 +59,7 @@ export class SnapshotVerifier {
     const tsaPresent = signed.rfc3161Token !== null && signed.rfc3161Token.length > 0;
     let tsaOk = false;
     let tsaTime: Date | null = null;
-    let tsaSigner: X509Certificate | null = null;
+    let tsaSigner: ParsedX509Certificate | null = null;
 
     if (tsaPresent && signed.rfc3161Token) {
       const tsaRes = Rfc3161TimestampClient.verifyToken(signed.rfc3161Token, canonical, {
@@ -80,9 +85,9 @@ export class SnapshotVerifier {
 
     if (certPresent && signed.signerCertificateDer) {
       try {
-        const cert = new X509Certificate(Buffer.from(signed.signerCertificateDer));
-        notBefore = new Date(cert.validFrom);
-        notAfter = new Date(cert.validTo);
+        const cert = parseX509Certificate(signed.signerCertificateDer);
+        notBefore = cert.validFrom;
+        notAfter = cert.validTo;
 
         const signTime = tsaTime ?? signed.record.createdAt;
         const lifetimeOk =
@@ -93,13 +98,16 @@ export class SnapshotVerifier {
           );
         }
 
-        const keyMatchesSig = verifySignatureWithCertificate(
-          cert,
+        const keyMatchesSig = verifySignatureWithSpki(
+          cert.spkiDer,
           signed.localSignatureAlgorithmOid,
+          null,
           canonical,
           signed.localSignature,
-          warnings,
         );
+        if (!keyMatchesSig) {
+          warnings.push("Embedded signer certificate public key does not match the local signature.");
+        }
 
         certValidAtSign = lifetimeOk && keyMatchesSig;
 
@@ -142,31 +150,5 @@ export class SnapshotVerifier {
       warnings,
       overallValid,
     };
-  }
-}
-
-function verifySignatureWithCertificate(
-  cert: X509Certificate,
-  algorithmOid: string,
-  canonicalData: Uint8Array,
-  signature: Uint8Array,
-  warnings: string[],
-): boolean {
-  const alg = SignatureAlgorithmInfo.fromOid(algorithmOid);
-  if (!alg) {
-    warnings.push(`Unknown signature OID ${algorithmOid}; cannot verify signer certificate binding.`);
-    return false;
-  }
-
-  try {
-    const certVerifier = new NodeCryptoLocalVerifier(cert.publicKey, alg);
-    if (!certVerifier.verify(canonicalData, signature)) {
-      warnings.push("Embedded signer certificate public key does not match the local signature.");
-      return false;
-    }
-    return true;
-  } catch (err) {
-    warnings.push(`Failed to verify signer certificate binding: ${(err as Error).message}`);
-    return false;
   }
 }

@@ -4,7 +4,7 @@
 [![Nightly](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/nightly.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/nightly.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-Wire-format compatible TypeScript port of [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET) for tamper-evident append-only logs with zero runtime dependencies (powered by Node.js `node:crypto`, including native ECDSA, Ed25519/Ed448, ML-DSA, and SLH-DSA on OpenSSL 3.5+).
+Wire-format compatible TypeScript port of [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET) for tamper-evident append-only logs, powered by audited pure-TypeScript [`@noble/*`](https://paulmillr.com/noble/) cryptography (`@noble/hashes`, `@noble/curves`, `@noble/post-quantum`) — running across Node.js 20+, Deno, Bun, and modern browsers without requiring OpenSSL 3.5+ or native bindings.
 
 ## Features
 

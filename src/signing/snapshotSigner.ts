@@ -1,6 +1,6 @@
-import crypto from "node:crypto";
 import os from "node:os";
 import type { Snapshot } from "../core/secureLog.js";
+import { randomBytes } from "./asn1.js";
 import type { LocalSigner } from "./localSigner.js";
 import type { Rfc3161TimestampClient } from "./rfc3161.js";
 import type { HashAlgorithmName } from "./signatureAlgorithm.js";
@@ -35,7 +35,7 @@ export class SnapshotSigner {
       throw options.signal.reason ?? new Error("Operation aborted.");
     }
 
-    const nonce = new Uint8Array(crypto.randomBytes(16));
+    const nonce = randomBytes(16);
     const record = new SnapshotRecord({
       mmrSize: snapshot.mmrSize,
       leafCount: snapshot.leafCount,
@@ -66,14 +66,13 @@ export class SnapshotSigner {
     });
   }
 
-  /**
-   * Builds a standard attribute bag containing operator/host/tool version metadata.
-   */
-  static standardAttributes(options: {
-    operatorId?: string | null;
-    buildHash?: string | null;
-    customTool?: string | null;
-  } = {}): Record<string, string> {
+  static standardAttributes(
+    options: {
+      operatorId?: string | null;
+      buildHash?: string | null;
+      customTool?: string | null;
+    } = {},
+  ): Record<string, string> {
     const dict: Record<string, string> = {
       host: os.hostname(),
       process_id: String(process.pid),

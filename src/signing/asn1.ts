@@ -1,17 +1,12 @@
 import { InvalidDataError } from "../core/store.js";
 
 export interface DerNode {
-  /** Full first tag byte (for single-byte tags). */
   readonly tag: number;
-  /** Tag class: 0 = Universal, 1 = Application, 2 = Context-Specific, 3 = Private. */
   readonly tagClass: number;
   readonly constructed: boolean;
   readonly tagNumber: number;
-  /** Raw bytes of the entire TLV (tag + length + value). */
   readonly raw: Uint8Array;
-  /** Value bytes only. */
   readonly content: Uint8Array;
-  /** Parsed children if constructed (lazily or eagerly populated). */
   children(): DerNode[];
 }
 
@@ -29,7 +24,82 @@ export const TAG_GENERALIZED_TIME = 0x18;
 export const TAG_SEQUENCE = 0x30;
 export const TAG_SET = 0x31;
 
-/** Parses a single DER TLV starting at `offset` and returns the node and next offset. */
+const textDecoder = new TextDecoder("utf-8");
+const textEncoder = new TextEncoder();
+
+export function utf8Encode(s: string): Uint8Array {
+  return textEncoder.encode(s);
+}
+
+export function utf8Decode(bytes: Uint8Array): string {
+  return textDecoder.decode(bytes);
+}
+
+export function asciiDecode(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+  return out;
+}
+
+export function asciiEncode(s: string): Uint8Array {
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
+  return out;
+}
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) {
+    s += bytes[i].toString(16).padStart(2, "0");
+  }
+  return s;
+}
+
+export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+export function base64Encode(bytes: Uint8Array): string {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const trip = (b0 << 16) | (b1 << 8) | b2;
+    out += B64_CHARS[(trip >> 18) & 63];
+    out += B64_CHARS[(trip >> 12) & 63];
+    out += i + 1 < bytes.length ? B64_CHARS[(trip >> 6) & 63] : "=";
+    out += i + 2 < bytes.length ? B64_CHARS[trip & 63] : "=";
+  }
+  return out;
+}
+
+export function base64Decode(b64: string): Uint8Array {
+  const clean = b64.replace(/\s+/g, "");
+  if (typeof Buffer !== "undefined") {
+    return new Uint8Array(Buffer.from(clean, "base64"));
+  }
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function randomBytes(len: number): Uint8Array {
+  const out = new Uint8Array(len);
+  globalThis.crypto.getRandomValues(out);
+  return out;
+}
+
 export function parseDerAt(
   bytes: Uint8Array,
   offset = 0,
@@ -45,7 +115,6 @@ export function parseDerAt(
   let tagNumber = firstTag & 0x1f;
 
   if (tagNumber === 0x1f) {
-    // High-tag-number form
     tagNumber = 0;
     let count = 0;
     while (true) {
@@ -103,7 +172,6 @@ export function parseDerAt(
   return { node, nextOffset };
 }
 
-/** Parses exactly one DER element consuming the entire buffer. */
 export function parseDer(bytes: Uint8Array): DerNode {
   const { node, nextOffset } = parseDerAt(bytes, 0);
   if (nextOffset !== bytes.length) {
@@ -114,7 +182,6 @@ export function parseDer(bytes: Uint8Array): DerNode {
   return node;
 }
 
-/** Parses a sequence of consecutive DER elements from a buffer. */
 export function parseDerChildren(bytes: Uint8Array): DerNode[] {
   const nodes: DerNode[] = [];
   let offset = 0;
@@ -166,7 +233,6 @@ export function derSequence(elements: Uint8Array[]): Uint8Array {
 }
 
 export function derSet(elements: Uint8Array[]): Uint8Array {
-  // DER requires SET OF elements sorted lexicographically by encoded bytes
   const sorted = [...elements].sort(compareBytes);
   return derWrap(TAG_SET, concatBytes(sorted));
 }
@@ -187,6 +253,13 @@ export function derOctetString(data: Uint8Array): Uint8Array {
   return derWrap(TAG_OCTET_STRING, data);
 }
 
+export function derBitString(data: Uint8Array): Uint8Array {
+  const content = new Uint8Array(1 + data.length);
+  content[0] = 0x00;
+  content.set(data, 1);
+  return derWrap(TAG_BIT_STRING, content);
+}
+
 export function derNull(): Uint8Array {
   return new Uint8Array([TAG_NULL, 0x00]);
 }
@@ -198,7 +271,7 @@ export function derBoolean(value: boolean): Uint8Array {
 export function derInteger(value: bigint | number): Uint8Array {
   let v = typeof value === "bigint" ? value : BigInt(value);
   if (v === 0n) return new Uint8Array([TAG_INTEGER, 0x01, 0x00]);
-  if (v < 0n) throw new RangeError("Negative DER integer encoding not needed here.");
+  if (v < 0n) throw new RangeError("Negative DER integer encoding not supported.");
   const bytes: number[] = [];
   while (v > 0n) {
     bytes.unshift(Number(v & 0xffn));
@@ -283,9 +356,16 @@ export function decodeIntegerBigInt(content: Uint8Array): bigint {
   return v;
 }
 
+export function decodeUnsignedBigInt(content: Uint8Array): bigint {
+  let v = 0n;
+  for (const b of content) {
+    v = (v << 8n) | BigInt(b);
+  }
+  return v;
+}
+
 export function decodeGeneralizedTime(content: Uint8Array): Date {
-  const s = Buffer.from(content).toString("ascii");
-  // Format: YYYYMMDDHHMMSS(.fraction)?Z
+  const s = asciiDecode(content);
   const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.(\d+))?Z$/.exec(s);
   if (!m) throw new InvalidDataError(`Invalid GeneralizedTime '${s}'.`);
   const year = Number(m[1]);
@@ -307,7 +387,7 @@ export function decodeAsn1Time(node: DerNode): Date {
     return decodeGeneralizedTime(node.content);
   }
   if (node.tag === TAG_UTC_TIME) {
-    const s = Buffer.from(node.content).toString("ascii");
+    const s = asciiDecode(node.content);
     const m = /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z$/.exec(s);
     if (!m) throw new InvalidDataError(`Invalid UTCTime '${s}'.`);
     const yy = Number(m[1]);
@@ -330,7 +410,6 @@ export function derAlgorithmIdentifier(oid: string, includeNull = false): Uint8A
   return derSequence(includeNull ? [derOid(oid), derNull()] : [derOid(oid)]);
 }
 
-/** Lexicographic byte comparison (unsigned). */
 export function compareBytes(a: Uint8Array, b: Uint8Array): number {
   const minLen = Math.min(a.length, b.length);
   for (let i = 0; i < minLen; i++) {
@@ -339,21 +418,19 @@ export function compareBytes(a: Uint8Array, b: Uint8Array): number {
   return a.length - b.length;
 }
 
-/** Extracts all PEM blocks from a PEM string. */
 export function parsePemBlocks(pem: string): Array<{ type: string; der: Uint8Array }> {
   const regex = /-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/g;
   const blocks: Array<{ type: string; der: Uint8Array }> = [];
   let match: RegExpExecArray | null;
   while ((match = regex.exec(pem)) !== null) {
     const type = match[1].trim();
-    const b64 = match[2].replace(/\s+/g, "");
-    blocks.push({ type, der: new Uint8Array(Buffer.from(b64, "base64")) });
+    blocks.push({ type, der: base64Decode(match[2]) });
   }
   return blocks;
 }
 
 export function encodePem(type: string, der: Uint8Array): string {
-  const b64 = Buffer.from(der).toString("base64");
+  const b64 = base64Encode(der);
   const lines: string[] = [];
   for (let i = 0; i < b64.length; i += 64) {
     lines.push(b64.slice(i, i + 64));

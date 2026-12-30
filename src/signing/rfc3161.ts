@@ -1,8 +1,9 @@
-import crypto, { X509Certificate } from "node:crypto";
 import fs from "node:fs";
 import { fixedTimeEquals } from "../core/hasher.js";
 import { InvalidDataError } from "../core/store.js";
 import {
+  bytesEqual,
+  bytesToHex,
   decodeGeneralizedTime,
   decodeIntegerBigInt,
   decodeOid,
@@ -16,6 +17,7 @@ import {
   derWrap,
   parseDer,
   parsePemBlocks,
+  randomBytes,
   TAG_INTEGER,
   TAG_OCTET_STRING,
   TAG_OID,
@@ -26,31 +28,24 @@ import {
 import {
   type HashAlgorithmName,
   hashData,
-  nodeHashName,
   oidForHashAlg,
   tryMapHashOid,
 } from "./signatureAlgorithm.js";
+import {
+  type ParsedX509Certificate,
+  parseX509Certificate,
+  validateCertificateChain,
+  verifySignatureWithSpki,
+} from "./x509.js";
 
 const OID_SIGNED_DATA = "1.2.840.113549.1.7.2";
 const OID_TST_INFO = "1.2.840.113549.1.9.16.1.4";
 const OID_MESSAGE_DIGEST = "1.2.840.113549.1.9.4";
-const OID_RSA_ENCRYPTION = "1.2.840.113549.1.1.1";
-const OID_RSA_PSS = "1.2.840.113549.1.1.10";
-const OID_SHA256_RSA = "1.2.840.113549.1.1.11";
-const OID_SHA384_RSA = "1.2.840.113549.1.1.12";
-const OID_SHA512_RSA = "1.2.840.113549.1.1.13";
-const OID_EC_PUBLIC_KEY = "1.2.840.10045.2.1";
-const OID_ECDSA_SHA256 = "1.2.840.10045.4.3.2";
-const OID_ECDSA_SHA384 = "1.2.840.10045.4.3.3";
-const OID_ECDSA_SHA512 = "1.2.840.10045.4.3.4";
-const OID_ED25519 = "1.3.101.112";
-const OID_ED448 = "1.3.101.113";
-const OID_EXT_SKI = "2.5.29.14";
 
 export interface TsaVerifyResult {
   readonly valid: boolean;
   readonly timestamp: Date | null;
-  readonly signerCertificate: X509Certificate | null;
+  readonly signerCertificate: ParsedX509Certificate | null;
   readonly warnings: string[];
 }
 
@@ -61,8 +56,8 @@ export interface TsaTokenInfo {
   readonly serialNumber: bigint;
   readonly nonce: bigint | null;
   readonly tstInfoDer: Uint8Array;
-  readonly certificates: X509Certificate[];
-  readonly signerCertificate: X509Certificate | null;
+  readonly certificates: ParsedX509Certificate[];
+  readonly signerCertificate: ParsedX509Certificate | null;
   readonly signerInfo: ParsedSignerInfo | null;
 }
 
@@ -78,95 +73,10 @@ interface ParsedSignerInfo {
   readonly signature: Uint8Array;
 }
 
-/**
- * Validates an X.509 certificate chain from `leaf` up to one of `trustAnchors`
- * at `verificationTime`.
- */
-export function validateCertificateChain(
-  leaf: X509Certificate,
-  verificationTime: Date,
-  trustAnchors: X509Certificate[],
-  extraCandidates: X509Certificate[] = [],
-  warnings: string[] = [],
-): boolean {
-  if (trustAnchors.length === 0) return true;
-
-  const isValidAtTime = (cert: X509Certificate): boolean => {
-    const nb = new Date(cert.validFrom);
-    const na = new Date(cert.validTo);
-    return verificationTime.getTime() >= nb.getTime() && verificationTime.getTime() <= na.getTime();
-  };
-
-  if (!isValidAtTime(leaf)) {
-    warnings.push(
-      `Certificate '${leaf.subject}' is not valid at ${verificationTime.toISOString()} (${leaf.validFrom} .. ${leaf.validTo}).`,
-    );
-    return false;
-  }
-
-  const visited = new Set<string>();
-  let current = leaf;
-
-  for (let depth = 0; depth < 10; depth++) {
-    const fp = current.fingerprint256;
-    if (visited.has(fp)) break;
-    visited.add(fp);
-
-    // Direct match to a trust anchor (e.g. self-signed anchor)
-    for (const anchor of trustAnchors) {
-      if (anchor.fingerprint256 === fp) {
-        if (!isValidAtTime(anchor)) {
-          warnings.push(`Trust anchor '${anchor.subject}' expired at ${verificationTime.toISOString()}.`);
-          return false;
-        }
-        return true;
-      }
-    }
-
-    // Check if any trust anchor directly issued `current`
-    for (const anchor of trustAnchors) {
-      try {
-        if (current.checkIssued(anchor) && current.verify(anchor.publicKey)) {
-          if (!isValidAtTime(anchor)) {
-            warnings.push(`Trust anchor '${anchor.subject}' not valid at ${verificationTime.toISOString()}.`);
-            return false;
-          }
-          return true;
-        }
-      } catch {
-        // ignore mismatch
-      }
-    }
-
-    // Try stepping through intermediate certificates in extraCandidates
-    let nextIssuer: X509Certificate | null = null;
-    for (const cand of extraCandidates) {
-      if (visited.has(cand.fingerprint256)) continue;
-      if (!cand.ca) continue;
-      try {
-        if (current.checkIssued(cand) && current.verify(cand.publicKey)) {
-          if (!isValidAtTime(cand)) {
-            warnings.push(`Intermediate CA '${cand.subject}' not valid at ${verificationTime.toISOString()}.`);
-            return false;
-          }
-          nextIssuer = cand;
-          break;
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    if (!nextIssuer) break;
-    current = nextIssuer;
-  }
-
-  warnings.push(`Certificate '${leaf.subject}' could not be chained to any provided trust anchor.`);
-  return false;
-}
+export { validateCertificateChain };
 
 /**
- * HTTP client and offline verifier for RFC 3161 Timestamp Authorities.
+ * HTTP client and pure-TS offline verifier for RFC 3161 Timestamp Authorities.
  */
 export class Rfc3161TimestampClient {
   readonly tsaUrl: string;
@@ -192,11 +102,10 @@ export class Rfc3161TimestampClient {
     options: { requestSignerCertificates?: boolean; requestedPolicyOid?: string; signal?: AbortSignal } = {},
   ): Promise<Uint8Array> {
     const reqCert = options.requestSignerCertificates ?? true;
-    const nonceBytes = crypto.randomBytes(8);
-    // Ensure positive non-zero nonce
+    const nonceBytes = randomBytes(8);
     nonceBytes[0] &= 0x7f;
-    if (nonceBytes.every((b: number) => b === 0)) nonceBytes[7] = 1;
-    const expectedNonce = BigInt("0x" + nonceBytes.toString("hex"));
+    if (nonceBytes.every((b) => b === 0)) nonceBytes[7] = 1;
+    const expectedNonce = BigInt("0x" + bytesToHex(nonceBytes));
 
     const hashOid = oidForHashAlg(hashAlgorithm);
     const msgImprint = derSequence([derAlgorithmIdentifier(hashOid, true), derOctetString(hash)]);
@@ -220,7 +129,7 @@ export class Rfc3161TimestampClient {
       const resp = await fetch(this.tsaUrl, {
         method: "POST",
         headers: { "Content-Type": "application/timestamp-query" },
-        body: Buffer.from(reqDer),
+        body: Uint8Array.from(reqDer),
         signal: controller.signal,
       });
       if (!resp.ok) {
@@ -244,8 +153,8 @@ export class Rfc3161TimestampClient {
     originalData: Uint8Array,
     options: {
       hashAlgorithm?: HashAlgorithmName | null;
-      trustAnchors?: X509Certificate[] | null;
-      extraCandidates?: X509Certificate[] | null;
+      trustAnchors?: ParsedX509Certificate[] | null;
+      extraCandidates?: ParsedX509Certificate[] | null;
     } = {},
   ): TsaVerifyResult {
     const warnings: string[] = [];
@@ -260,7 +169,13 @@ export class Rfc3161TimestampClient {
     }
 
     const dataHash = hashData(originalData, effectiveHash);
-    return verifyParsedTokenForHash(parsed, dataHash, options.trustAnchors ?? null, options.extraCandidates ?? [], warnings);
+    return verifyParsedTokenForHash(
+      parsed,
+      dataHash,
+      options.trustAnchors ?? null,
+      options.extraCandidates ?? [],
+      warnings,
+    );
   }
 
   static verifyTokenForHash(
@@ -268,8 +183,8 @@ export class Rfc3161TimestampClient {
     expectedHash: Uint8Array,
     options: {
       hashAlgorithm?: HashAlgorithmName | null;
-      trustAnchors?: X509Certificate[] | null;
-      extraCandidates?: X509Certificate[] | null;
+      trustAnchors?: ParsedX509Certificate[] | null;
+      extraCandidates?: ParsedX509Certificate[] | null;
     } = {},
   ): TsaVerifyResult {
     const warnings: string[] = [];
@@ -283,10 +198,22 @@ export class Rfc3161TimestampClient {
       return { valid: false, timestamp: null, signerCertificate: null, warnings };
     }
 
-    return verifyParsedTokenForHash(parsed, expectedHash, options.trustAnchors ?? null, options.extraCandidates ?? [], warnings);
+    return verifyParsedTokenForHash(
+      parsed,
+      expectedHash,
+      options.trustAnchors ?? null,
+      options.extraCandidates ?? [],
+      warnings,
+    );
   }
 
-  static tryReadTokenInfo(tokenDer: Uint8Array): { timestamp: Date; signerCertificate: X509Certificate | null; hashAlgorithmOid: string } | null {
+  static tryReadTokenInfo(
+    tokenDer: Uint8Array,
+  ): {
+    timestamp: Date;
+    signerCertificate: ParsedX509Certificate | null;
+    hashAlgorithmOid: string;
+  } | null {
     const parsed = parseTimeStampToken(tokenDer, [], []);
     if (!parsed) return null;
     return {
@@ -296,16 +223,19 @@ export class Rfc3161TimestampClient {
     };
   }
 
-  static loadTrustAnchorsFromPem(pemBundlePath: string): X509Certificate[] {
-    const pem = fs.readFileSync(pemBundlePath, "utf8");
+  static parseTrustAnchorsFromPem(pem: string): ParsedX509Certificate[] {
     const blocks = parsePemBlocks(pem);
-    const certs: X509Certificate[] = [];
+    const certs: ParsedX509Certificate[] = [];
     for (const b of blocks) {
       if (b.type === "CERTIFICATE" || b.type === "X509 CERTIFICATE") {
-        certs.push(new X509Certificate(Buffer.from(b.der)));
+        certs.push(parseX509Certificate(b.der));
       }
     }
     return certs;
+  }
+
+  static loadTrustAnchorsFromPem(pemBundlePath: string): ParsedX509Certificate[] {
+    return Rfc3161TimestampClient.parseTrustAnchorsFromPem(fs.readFileSync(pemBundlePath, "utf8"));
   }
 }
 
@@ -350,7 +280,7 @@ function extractTokenFromTimeStampResp(respBytes: Uint8Array, expectedNonce: big
 
 function parseTimeStampToken(
   tokenDer: Uint8Array,
-  extraCandidates: X509Certificate[],
+  extraCandidates: ParsedX509Certificate[],
   warnings: string[],
 ): TsaTokenInfo | null {
   try {
@@ -385,7 +315,6 @@ function parseTimeStampToken(
       return null;
     }
 
-    // sdFields[0] = version, sdFields[1] = digestAlgorithms, sdFields[2] = encapContentInfo
     const encap = sdFields[2].children();
     if (encap.length < 2 || encap[0].tag !== TAG_OID) {
       warnings.push("Token decoding failed: invalid encapContentInfo.");
@@ -403,14 +332,12 @@ function parseTimeStampToken(
     }
     const tstInfoDer = eContentWrapper[0].content;
 
-    // Parse TSTInfo
     const tstInfo = parseDer(tstInfoDer);
     if (tstInfo.tag !== TAG_SEQUENCE) {
       warnings.push("Token decoding failed: TSTInfo not a SEQUENCE.");
       return null;
     }
     const tstFields = tstInfo.children();
-    // version, policy, messageImprint, serialNumber, genTime, [accuracy], [ordering], [nonce], ...
     if (tstFields.length < 5) {
       warnings.push("Token decoding failed: TSTInfo too short.");
       return null;
@@ -435,15 +362,14 @@ function parseTimeStampToken(
       }
     }
 
-    // Parse optional [0] certificates and signerInfos
-    const certificates: X509Certificate[] = [];
+    const certificates: ParsedX509Certificate[] = [];
     let signerInfosNode: DerNode | null = null;
     for (let i = 3; i < sdFields.length; i++) {
       const f = sdFields[i];
       if (f.tagClass === 2 && f.tagNumber === 0) {
         for (const certNode of f.children()) {
           try {
-            certificates.push(new X509Certificate(Buffer.from(certNode.raw)));
+            certificates.push(parseX509Certificate(certNode.raw));
           } catch {
             // ignore non-X.509 certificate choices
           }
@@ -485,8 +411,7 @@ function parseSignerInfo(node: DerNode): ParsedSignerInfo {
   const fields = node.children();
   if (fields.length < 5) throw new InvalidDataError("SignerInfo too short.");
 
-  let idx = 0;
-  idx++; // version
+  let idx = 1; // skip version
   const sidNode = fields[idx++];
   let sidType: "issuerAndSerial" | "ski";
   let issuerDer: Uint8Array | undefined;
@@ -531,60 +456,38 @@ function parseSignerInfo(node: DerNode): ParsedSignerInfo {
   };
 }
 
-function matchSignerCert(si: ParsedSignerInfo, certs: X509Certificate[]): X509Certificate | null {
-  for (const cert of certs) {
-    try {
-      const certNode = parseDer(new Uint8Array(cert.raw));
-      const tbs = certNode.children()[0].children();
-      let idx = 0;
-      if (tbs[0].tagClass === 2 && tbs[0].tagNumber === 0) idx++; // explicit [0] version
-      const certSerial = tbs[idx++].content;
-      idx++; // signature alg
-      const certIssuer = tbs[idx++].raw;
+function normalizeSerial(bytes: Uint8Array): Uint8Array {
+  let start = 0;
+  while (start < bytes.length - 1 && bytes[start] === 0) start++;
+  return bytes.subarray(start);
+}
 
-      if (si.sidType === "issuerAndSerial" && si.issuerDer && si.serialBytes) {
-        if (
-          Buffer.from(certIssuer).equals(Buffer.from(si.issuerDer)) &&
-          normalizeSerial(certSerial).equals(normalizeSerial(si.serialBytes))
-        ) {
-          return cert;
-        }
-      } else if (si.sidType === "ski" && si.ski) {
-        // Look for SKI extension (2.5.29.14) in TBSCertificate [3] extensions
-        for (const f of tbs) {
-          if (f.tagClass === 2 && f.tagNumber === 3) {
-            const exts = f.children()[0].children();
-            for (const ext of exts) {
-              const extFields = ext.children();
-              if (decodeOid(extFields[0].content) === OID_EXT_SKI) {
-                const extValOctets = extFields[extFields.length - 1].content;
-                const skiNode = parseDer(extValOctets);
-                if (Buffer.from(skiNode.content).equals(Buffer.from(si.ski))) {
-                  return cert;
-                }
-              }
-            }
-          }
-        }
+function matchSignerCert(
+  si: ParsedSignerInfo,
+  certs: ParsedX509Certificate[],
+): ParsedX509Certificate | null {
+  for (const cert of certs) {
+    if (si.sidType === "issuerAndSerial" && si.issuerDer && si.serialBytes) {
+      if (
+        bytesEqual(cert.issuerRaw, si.issuerDer) &&
+        bytesEqual(normalizeSerial(cert.serialBytes), normalizeSerial(si.serialBytes))
+      ) {
+        return cert;
       }
-    } catch {
-      // ignore malformed cert
+    } else if (si.sidType === "ski" && si.ski && cert.ski) {
+      if (bytesEqual(cert.ski, si.ski)) {
+        return cert;
+      }
     }
   }
   return certs.length === 1 ? certs[0] : null;
 }
 
-function normalizeSerial(bytes: Uint8Array): Buffer {
-  let start = 0;
-  while (start < bytes.length - 1 && bytes[start] === 0) start++;
-  return Buffer.from(bytes.subarray(start));
-}
-
 function verifyParsedTokenForHash(
   parsed: TsaTokenInfo,
   expectedHash: Uint8Array,
-  trustAnchors: X509Certificate[] | null,
-  extraCandidates: X509Certificate[],
+  trustAnchors: ParsedX509Certificate[] | null,
+  extraCandidates: ParsedX509Certificate[],
   warnings: string[],
 ): TsaVerifyResult {
   if (!fixedTimeEquals(parsed.hashedMessage, expectedHash)) {
@@ -611,7 +514,6 @@ function verifyParsedTokenForHash(
 
   let dataToVerify: Uint8Array;
   if (si.signedAttrsRaw && si.signedAttrsNodes) {
-    // Check messageDigest attribute equals Hash(tstInfoDer)
     const computedDigest = hashData(parsed.tstInfoDer, digestAlg);
     let foundMd = false;
     for (const attr of si.signedAttrsNodes) {
@@ -632,14 +534,13 @@ function verifyParsedTokenForHash(
       warnings.push("CMS signedAttrs missing messageDigest attribute.");
       return { valid: false, timestamp: null, signerCertificate: null, warnings };
     }
-    // Per RFC 5652 §5.4: replace [0] IMPLICIT tag with SET OF tag (0x31)
     dataToVerify = derWrap(TAG_SET, si.signedAttrsRaw);
   } else {
     dataToVerify = parsed.tstInfoDer;
   }
 
-  const sigOk = verifyCmsSignature(
-    parsed.signerCertificate.publicKey,
+  const sigOk = verifySignatureWithSpki(
+    parsed.signerCertificate.spkiDer,
     si.sigAlgOid,
     digestAlg,
     dataToVerify,
@@ -650,9 +551,8 @@ function verifyParsedTokenForHash(
     return { valid: false, timestamp: null, signerCertificate: null, warnings };
   }
 
-  // Verify signer certificate was valid at the timestamp's genTime
-  const nb = new Date(parsed.signerCertificate.validFrom);
-  const na = new Date(parsed.signerCertificate.validTo);
+  const nb = parsed.signerCertificate.validFrom;
+  const na = parsed.signerCertificate.validTo;
   if (parsed.timestamp.getTime() < nb.getTime() || parsed.timestamp.getTime() > na.getTime()) {
     warnings.push(
       `TSA signer certificate not valid at timestamp ${parsed.timestamp.toISOString()} (${nb.toISOString()} .. ${na.toISOString()}).`,
@@ -660,7 +560,6 @@ function verifyParsedTokenForHash(
     return { valid: false, timestamp: null, signerCertificate: null, warnings };
   }
 
-  // Optional trust-anchor chain validation
   if (trustAnchors && trustAnchors.length > 0) {
     const allExtras = [...parsed.certificates, ...extraCandidates];
     const chainOk = validateCertificateChain(
@@ -681,66 +580,4 @@ function verifyParsedTokenForHash(
     signerCertificate: parsed.signerCertificate,
     warnings,
   };
-}
-
-function verifyCmsSignature(
-  publicKey: crypto.KeyObject,
-  sigAlgOid: string,
-  digestAlg: HashAlgorithmName,
-  data: Uint8Array,
-  signature: Uint8Array,
-): boolean {
-  try {
-    if (sigAlgOid === OID_ED25519 || sigAlgOid === OID_ED448 || sigAlgOid.startsWith("2.16.840.1.101.3.4.3.")) {
-      return crypto.verify(null, data, publicKey, signature);
-    }
-
-    const hashName = nodeHashName(digestAlg);
-    if (sigAlgOid === OID_RSA_PSS) {
-      return crypto.verify(
-        hashName,
-        data,
-        { key: publicKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING },
-        signature,
-      );
-    }
-
-    if (
-      sigAlgOid === OID_EC_PUBLIC_KEY ||
-      sigAlgOid === OID_ECDSA_SHA256 ||
-      sigAlgOid === OID_ECDSA_SHA384 ||
-      sigAlgOid === OID_ECDSA_SHA512
-    ) {
-      const algHash =
-        sigAlgOid === OID_ECDSA_SHA256
-          ? "sha256"
-          : sigAlgOid === OID_ECDSA_SHA384
-            ? "sha384"
-            : sigAlgOid === OID_ECDSA_SHA512
-              ? "sha512"
-              : hashName;
-      return crypto.verify(algHash, data, { key: publicKey, dsaEncoding: "der" }, signature);
-    }
-
-    if (
-      sigAlgOid === OID_RSA_ENCRYPTION ||
-      sigAlgOid === OID_SHA256_RSA ||
-      sigAlgOid === OID_SHA384_RSA ||
-      sigAlgOid === OID_SHA512_RSA
-    ) {
-      const algHash =
-        sigAlgOid === OID_SHA256_RSA
-          ? "sha256"
-          : sigAlgOid === OID_SHA384_RSA
-            ? "sha384"
-            : sigAlgOid === OID_SHA512_RSA
-              ? "sha512"
-              : hashName;
-      return crypto.verify(algHash, data, publicKey, signature);
-    }
-
-    return crypto.verify(hashName, data, publicKey, signature);
-  } catch {
-    return false;
-  }
 }

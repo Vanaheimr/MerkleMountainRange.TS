@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import crypto, { X509Certificate } from "node:crypto";
 import { describe, it } from "node:test";
 import {
   EvidenceRecord,
@@ -7,11 +6,17 @@ import {
   hashAlgForOid,
   hashData,
   InvalidDataError,
+  NobleLocalSigner,
   oidForHashAlg,
+  type ParsedX509Certificate,
+  parseX509Certificate,
+  SignatureAlgorithm,
   tryMapHashOid,
 } from "../src/index.js";
 import {
+  asciiEncode,
   derAlgorithmIdentifier,
+  derBitString,
   derContextTag,
   derInteger,
   derOctetString,
@@ -20,10 +25,10 @@ import {
   derSet,
   derWrap,
   parseDer,
-  TAG_BIT_STRING,
+  randomBytes,
   TAG_GENERALIZED_TIME,
-  TAG_SET,
   TAG_UTF8_STRING,
+  utf8Encode,
 } from "../src/signing/asn1.js";
 
 // ---- In-process Mock X.509 + RFC 3161 TSA for offline RFC 4998 verification tests ----
@@ -33,19 +38,22 @@ function encodeGenTime(d: Date): Uint8Array {
   const s =
     `${pad(d.getUTCFullYear(), 4)}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}` +
     `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
-  return derWrap(TAG_GENERALIZED_TIME, Buffer.from(s, "ascii"));
+  return derWrap(TAG_GENERALIZED_TIME, asciiEncode(s));
 }
 
 function createSelfSignedEcCert(
   cn: string,
   notBefore: Date,
   notAfter: Date,
-): { privateKey: crypto.KeyObject; cert: X509Certificate; issuerDer: Uint8Array; serial: bigint } {
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const spki = new Uint8Array(publicKey.export({ type: "spki", format: "der" }));
-  const serial = BigInt(crypto.randomBytes(6).readUIntBE(0, 6)) + 1n;
+): { signer: NobleLocalSigner; cert: ParsedX509Certificate; issuerDer: Uint8Array; serial: bigint } {
+  const signer = NobleLocalSigner.generate(SignatureAlgorithm.EcdsaP256Sha256);
+  const spki = signer.exportPublicKeyDer();
+  const serialBytes = randomBytes(6);
+  let serial = 0n;
+  for (const b of serialBytes) serial = (serial << 8n) | BigInt(b);
+  serial += 1n;
 
-  const rdn = derSet([derSequence([derOid("2.5.4.3"), derWrap(TAG_UTF8_STRING, Buffer.from(cn, "utf8"))])]);
+  const rdn = derSet([derSequence([derOid("2.5.4.3"), derWrap(TAG_UTF8_STRING, utf8Encode(cn))])]);
   const name = derSequence([rdn]);
   const sigAlg = derAlgorithmIdentifier("1.2.840.10045.4.3.2", false);
   const validity = derSequence([encodeGenTime(notBefore), encodeGenTime(notAfter)]);
@@ -58,27 +66,27 @@ function createSelfSignedEcCert(
     name,
     spki,
   ]);
-  const sig = new Uint8Array(crypto.sign("sha256", tbs, { key: privateKey, dsaEncoding: "der" }));
-  const bitString = derWrap(TAG_BIT_STRING, Buffer.concat([Buffer.from([0]), sig]));
+  const sig = signer.sign(tbs);
+  const bitString = derBitString(sig);
   const certDer = derSequence([tbs, sigAlg, bitString]);
   return {
-    privateKey,
-    cert: new X509Certificate(Buffer.from(certDer)),
+    signer,
+    cert: parseX509Certificate(certDer),
     issuerDer: name,
     serial,
   };
 }
 
 class MockTsa {
-  private readonly privateKey: crypto.KeyObject;
-  readonly cert: X509Certificate;
+  private readonly signer: NobleLocalSigner;
+  readonly cert: ParsedX509Certificate;
   private readonly issuerDer: Uint8Array;
   private readonly certSerial: bigint;
   private serial = 1n;
 
   constructor(cn: string, notBefore: Date, notAfter: Date) {
     const res = createSelfSignedEcCert(cn, notBefore, notAfter);
-    this.privateKey = res.privateKey;
+    this.signer = res.signer;
     this.cert = res.cert;
     this.issuerDer = res.issuerDer;
     this.certSerial = res.serial;
@@ -110,9 +118,7 @@ class MockTsa {
     ]);
     const signedAttrsSet = derSet([attrContentType, attrMsgDigest]);
     const signedAttrsContent = parseDer(signedAttrsSet).content;
-    const sig = new Uint8Array(
-      crypto.sign("sha256", signedAttrsSet, { key: this.privateKey, dsaEncoding: "der" }),
-    );
+    const sig = this.signer.sign(signedAttrsSet);
 
     const signerInfo = derSequence([
       derInteger(1),
@@ -132,7 +138,7 @@ class MockTsa {
       derInteger(3),
       derSet([derAlgorithmIdentifier(sha256Oid, false)]),
       encapContentInfo,
-      derContextTag(0, true, new Uint8Array(this.cert.raw)),
+      derContextTag(0, true, this.cert.raw),
       derSet([signerInfo]),
     ]);
 

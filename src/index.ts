@@ -46,21 +46,27 @@ export {
   tryMapHashOid,
 } from "./signing/signatureAlgorithm.js";
 export {
-  detectKeyAlgorithm,
   type LocalSigner,
   LocalSignerFactory,
   type LocalVerifier,
   LocalVerifierFactory,
+  NobleLocalSigner,
+  NobleLocalVerifier,
   NodeCryptoLocalSigner,
   NodeCryptoLocalVerifier,
 } from "./signing/localSigner.js";
+export {
+  type ParsedX509Certificate,
+  parseX509Certificate,
+  validateCertificateChain,
+  verifySignatureWithSpki,
+} from "./signing/x509.js";
 export { compareOrdinal, SnapshotRecord } from "./signing/snapshotRecord.js";
 export { SignedSnapshot } from "./signing/signedSnapshot.js";
 export {
   Rfc3161TimestampClient,
   type TsaTokenInfo,
   type TsaVerifyResult,
-  validateCertificateChain,
 } from "./signing/rfc3161.js";
 export { SnapshotSigner } from "./signing/snapshotSigner.js";
 export {

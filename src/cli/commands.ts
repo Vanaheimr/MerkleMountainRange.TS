@@ -376,7 +376,7 @@ export function runKeygen(args: string[], io: CliIo = defaultIo): number {
   const alg = SignatureAlgorithmInfo.parseName(algName);
   const signer = LocalSignerFactory.generate(alg);
 
-  io.stdout.write(`Generating ${alg} keypair (NodeCryptoLocalSigner) ...\n`);
+  io.stdout.write(`Generating ${alg} keypair (NobleLocalSigner) ...\n`);
   fs.writeFileSync(privPath, signer.exportPrivateKeyPem(), {
     encoding: "utf8",
     mode: process.platform === "win32" ? undefined : 0o600,
