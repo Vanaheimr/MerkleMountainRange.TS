@@ -5,7 +5,8 @@
 [![Conformance CI](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/%40vanaheimr%2Fmmr.svg)](https://www.npmjs.com/package/@vanaheimr/mmr)
 
-Wire-format compatible TypeScript port of [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET) for tamper-evident append-only logs, powered by audited pure-TypeScript [`@noble/*`](https://paulmillr.com/noble/) cryptography (`@noble/hashes`, `@noble/curves`, `@noble/post-quantum`) — running across Node.js 24.11+, Deno, Bun, and modern browsers without requiring OpenSSL 3.5+ or native bindings.
+Append-only Merkle Mountain Range (MMR) library for tamper-evident append-only log files with ECDSA/EdDSA/Post-Quantum signatures, RFC 3161 trusted timestamping, and RFC 4998 long-term validation.
+Implemented in pure-TypeScript [`@noble/*`](https://paulmillr.com/noble/) cryptography (`@noble/hashes`, `@noble/curves`, `@noble/post-quantum`) — running across Node.js 24.11+, Deno, Bun, and modern browsers.
 
 ## Installation
 
