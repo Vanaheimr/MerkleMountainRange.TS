@@ -66,9 +66,6 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 export function base64Encode(bytes: Uint8Array): string {
-  if (typeof Buffer !== "undefined") {
-    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
-  }
   let out = "";
   for (let i = 0; i < bytes.length; i += 3) {
     const b0 = bytes[i];
@@ -85,9 +82,6 @@ export function base64Encode(bytes: Uint8Array): string {
 
 export function base64Decode(b64: string): Uint8Array {
   const clean = b64.replace(/\s+/g, "");
-  if (typeof Buffer !== "undefined") {
-    return new Uint8Array(Buffer.from(clean, "base64"));
-  }
   const bin = atob(clean);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);

@@ -40,7 +40,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["eslint.config.mjs", "vitest.config.ts"],
+    files: ["eslint.config.mjs", "vitest.config.ts", "tsup.config.ts"],
     ...tseslint.configs.disableTypeChecked,
   },
 );

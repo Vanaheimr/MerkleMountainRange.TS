@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM"],
+    "types": [],
+    "noEmit": true
+  },
+  "include": [
+    "src/browser.ts",
+    "src/core/frameFormat.ts",
+    "src/core/hasher.ts",
+    "src/core/mmr.ts",
+    "src/core/mmrPosition.ts",
+    "src/core/proofs.ts",
+    "src/core/store.ts",
+    "src/signing/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist"]
+}

@@ -14,14 +14,22 @@ Wire-format compatible TypeScript port of [Vanaheimr/MerkleMountainRange.NET](ht
 - **RFC 4998 ERS**: `EvidenceRecord` with DER IMPLICIT tagging, §5.1 time-stamp renewal, §5.2 hash-tree renewal, monotonicity and renewal-before-expiry checks.
 - **CLI (`vmmr`)**: `selftest`, `info`, `verify`, `sign`, `verify-snapshot`, `keygen`, `ers` with `--json`, `--quiet`, `--verbose` flags.
 
+## Entrypoints
+
+- **`@vanaheimr/mmr`** (`"browser"` / `"default"` or `@vanaheimr/mmr/browser`): 100% browser-safe core (`MmrPosition`, `Sha256MmrHasher`, `InMemoryMmrStore`, `MerkleMountainRange`, `FrameFormat`, `SnapshotRecord`, `SignedSnapshot`, `NobleLocalSigner`/`Verifier`, `x509`, `Rfc3161TimestampClient`, `SnapshotSigner`/`Verifier`, `EvidenceRecord`) with zero `node:*` imports or `Buffer` usage (verified via `tsconfig.browser.json`).
+- **`@vanaheimr/mmr`** (`"node"` or `@vanaheimr/mmr/node`): Full Node.js API adding `FileMmrStore`, `SecureLog`, `RotatingSecureLog`, `AsyncSecureLog`, `ReplayProtectionStore`, and filesystem PEM/snapshot/ERS helpers.
+- **`vmmr`** CLI (`bin`): `selftest`, `info`, `verify`, `sign`, `verify-snapshot`, `keygen`, `ers`.
+
 ## Build, Lint & Test
 
 ```bash
-npm run build
+npm run typecheck
 npm run lint
+npm run build
 npm test
 npm run test:coverage
 npm run selftest
+npm run verify
 ```
 
 ## Conformance & Interoperability

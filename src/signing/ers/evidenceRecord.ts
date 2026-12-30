@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import type { ParsedX509Certificate } from "../x509.js";
 import { fixedTimeEquals } from "../../core/hasher.js";
 import { InvalidDataError } from "../../core/store.js";
@@ -442,14 +441,6 @@ export class EvidenceRecord {
     }
 
     return new EvidenceRecord(chains, chainDigestOids);
-  }
-
-  writeToFile(filePath: string): void {
-    fs.writeFileSync(filePath, this.encode());
-  }
-
-  static readFromFile(filePath: string): EvidenceRecord {
-    return EvidenceRecord.decode(new Uint8Array(fs.readFileSync(filePath)));
   }
 
   static oidForHashAlg = oidForHashAlg;

@@ -9,24 +9,22 @@ import type {
   AppendResult,
   MmrConsistencyProof,
   MmrInclusionProof,
+  Snapshot,
 } from "./proofs.js";
 import { type Logger, ReplayProtectionStore } from "./replayProtectionStore.js";
-import { FileMmrStore, InvalidDataError, readExact, writeExact } from "./store.js";
+import { InvalidDataError } from "./store.js";
+import { FileMmrStore, readExact, writeExact } from "../node/fileMmrStore.js";
 
 const LOG_MAGIC = Buffer.from("VHRLOG01", "ascii");
 const PREAMBLE_SIZE = 16;
+
+export type { Snapshot };
 
 export interface LogEntry {
   readonly index: bigint;
   readonly fileOffset: bigint;
   readonly timestamp: bigint;
   readonly payload: Uint8Array;
-}
-
-export interface Snapshot {
-  readonly mmrSize: bigint;
-  readonly leafCount: bigint;
-  readonly root: Uint8Array;
 }
 
 export interface SecureLogOpenOptions {

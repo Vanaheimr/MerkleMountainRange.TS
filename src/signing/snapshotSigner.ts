@@ -1,5 +1,4 @@
-import os from "node:os";
-import type { Snapshot } from "../core/secureLog.js";
+import type { Snapshot } from "../core/proofs.js";
 import { randomBytes } from "./asn1.js";
 import type { LocalSigner } from "./localSigner.js";
 import type { Rfc3161TimestampClient } from "./rfc3161.js";
@@ -71,15 +70,15 @@ export class SnapshotSigner {
       operatorId?: string | null;
       buildHash?: string | null;
       customTool?: string | null;
+      host?: string | null;
+      runtime?: string | null;
     } = {},
   ): Record<string, string> {
     const dict: Record<string, string> = {
-      host: os.hostname(),
-      process_id: String(process.pid),
-      tool_version: options.customTool ?? "@vanaheimr/mmr 1.0.0",
-      os: `${os.platform()} ${os.release()}`,
-      runtime: `node ${process.version}`,
+      tool_version: options.customTool ?? "@vanaheimr/mmr 0.1.0",
     };
+    if (options.host != null) dict.host = options.host;
+    if (options.runtime != null) dict.runtime = options.runtime;
     if (options.operatorId != null) dict.operator = options.operatorId;
     if (options.buildHash != null) dict.build_hash = options.buildHash;
     return dict;

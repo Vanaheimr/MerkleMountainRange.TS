@@ -1,7 +1,8 @@
 import { InvalidDataError } from "../core/store.js";
+import { asciiEncode, bytesEqual, utf8Decode, utf8Encode } from "./asn1.js";
 
-const MAGIC_V1 = Buffer.from("VHRSNAP1", "ascii");
-const MAGIC_V2 = Buffer.from("VHRSNAP2", "ascii");
+const MAGIC_V1 = asciiEncode("VHRSNAP1");
+const MAGIC_V2 = asciiEncode("VHRSNAP2");
 
 /**
  * Canonical, signable snapshot of an MMR state.
@@ -47,7 +48,7 @@ export class SnapshotRecord {
   }
 
   toCanonicalBytes(): Uint8Array {
-    const signerIdBytes = Buffer.from(this.signerId, "utf8");
+    const signerIdBytes = utf8Encode(this.signerId);
     const attrBlock = encodeAttributes(this.attributes ?? {});
 
     const len =
@@ -65,58 +66,59 @@ export class SnapshotRecord {
       4 +
       attrBlock.length;
 
-    const buf = Buffer.allocUnsafe(len);
+    const out = new Uint8Array(len);
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
     let pos = 0;
 
-    MAGIC_V2.copy(buf, pos);
+    out.set(MAGIC_V2, pos);
     pos += 8;
 
-    buf.writeBigInt64BE(this.mmrSize, pos);
+    dv.setBigInt64(pos, this.mmrSize, false);
     pos += 8;
-    buf.writeBigInt64BE(this.leafCount, pos);
+    dv.setBigInt64(pos, this.leafCount, false);
     pos += 8;
-    buf.writeInt32BE(this.hashAlgorithmId, pos);
+    dv.setInt32(pos, this.hashAlgorithmId, false);
     pos += 4;
-    buf.writeInt32BE(this.root.length, pos);
+    dv.setInt32(pos, this.root.length, false);
     pos += 4;
-    buf.set(this.root, pos);
+    out.set(this.root, pos);
     pos += this.root.length;
 
-    buf.writeBigInt64BE(BigInt(this.createdAt.getTime()), pos);
+    dv.setBigInt64(pos, BigInt(this.createdAt.getTime()), false);
     pos += 8;
-    buf.writeInt32BE(this.nonce.length, pos);
+    dv.setInt32(pos, this.nonce.length, false);
     pos += 4;
-    buf.set(this.nonce, pos);
+    out.set(this.nonce, pos);
     pos += this.nonce.length;
 
-    buf.writeInt32BE(signerIdBytes.length, pos);
+    dv.setInt32(pos, signerIdBytes.length, false);
     pos += 4;
-    signerIdBytes.copy(buf, pos);
+    out.set(signerIdBytes, pos);
     pos += signerIdBytes.length;
 
-    buf.writeInt32BE(attrBlock.length, pos);
+    dv.setInt32(pos, attrBlock.length, false);
     pos += 4;
-    attrBlock.copy(buf, pos);
+    out.set(attrBlock, pos);
 
-    return new Uint8Array(buf);
+    return out;
   }
 
   static parseCanonical(bytes: Uint8Array): SnapshotRecord {
     if (bytes.length < 8) {
       throw new InvalidDataError("Snapshot too short.");
     }
-    const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const magic = buf.subarray(0, 8);
-    if (magic.equals(MAGIC_V2)) return parseV2(buf.subarray(8));
-    if (magic.equals(MAGIC_V1)) return parseV1(buf.subarray(8));
+    const magic = bytes.subarray(0, 8);
+    if (bytesEqual(magic, MAGIC_V2)) return parseV2(bytes.subarray(8));
+    if (bytesEqual(magic, MAGIC_V1)) return parseV1(bytes.subarray(8));
     throw new InvalidDataError("Bad snapshot magic.");
   }
 }
 
-function parseV2(s: Buffer): SnapshotRecord {
+function parseV2(s: Uint8Array): SnapshotRecord {
   const { common, rest } = parseCommonPrefix(s);
   if (rest.length < 4) throw new InvalidDataError("V2 missing attrs len.");
-  const attrLen = rest.readInt32BE(0);
+  const dv = new DataView(rest.buffer, rest.byteOffset, rest.byteLength);
+  const attrLen = dv.getInt32(0, false);
   const afterLen = rest.subarray(4);
   if (attrLen < 0 || attrLen > afterLen.length) {
     throw new InvalidDataError("Bad attribute length.");
@@ -137,7 +139,7 @@ function parseV2(s: Buffer): SnapshotRecord {
   });
 }
 
-function parseV1(s: Buffer): SnapshotRecord {
+function parseV1(s: Uint8Array): SnapshotRecord {
   const { common, rest } = parseCommonPrefix(s);
   if (rest.length !== 0) {
     throw new InvalidDataError("Unexpected trailing bytes in V1 snapshot.");
@@ -145,19 +147,20 @@ function parseV1(s: Buffer): SnapshotRecord {
   return common;
 }
 
-function parseCommonPrefix(s: Buffer): { common: SnapshotRecord; rest: Buffer } {
+function parseCommonPrefix(s: Uint8Array): { common: SnapshotRecord; rest: Uint8Array } {
   if (s.length < 24) {
     throw new InvalidDataError("Snapshot truncated before root header.");
   }
 
+  const dv = new DataView(s.buffer, s.byteOffset, s.byteLength);
   let pos = 0;
-  const mmrSize = s.readBigInt64BE(pos);
+  const mmrSize = dv.getBigInt64(pos, false);
   pos += 8;
-  const leafCount = s.readBigInt64BE(pos);
+  const leafCount = dv.getBigInt64(pos, false);
   pos += 8;
-  const hashAlgorithmId = s.readInt32BE(pos);
+  const hashAlgorithmId = dv.getInt32(pos, false);
   pos += 4;
-  const rootLen = s.readInt32BE(pos);
+  const rootLen = dv.getInt32(pos, false);
   pos += 4;
 
   if (rootLen < 0 || rootLen > 256 || rootLen > s.length - pos) {
@@ -169,9 +172,9 @@ function parseCommonPrefix(s: Buffer): { common: SnapshotRecord; rest: Buffer } 
   if (s.length - pos < 12) {
     throw new InvalidDataError("Snapshot truncated before timestamp/nonce header.");
   }
-  const createdMs = s.readBigInt64BE(pos);
+  const createdMs = dv.getBigInt64(pos, false);
   pos += 8;
-  const nonceLen = s.readInt32BE(pos);
+  const nonceLen = dv.getInt32(pos, false);
   pos += 4;
 
   if (nonceLen < 0 || nonceLen > 256 || nonceLen > s.length - pos) {
@@ -183,12 +186,12 @@ function parseCommonPrefix(s: Buffer): { common: SnapshotRecord; rest: Buffer } 
   if (s.length - pos < 4) {
     throw new InvalidDataError("Snapshot truncated before signerId length.");
   }
-  const signerIdLen = s.readInt32BE(pos);
+  const signerIdLen = dv.getInt32(pos, false);
   pos += 4;
   if (signerIdLen < 0 || signerIdLen > 1024 || signerIdLen > s.length - pos) {
     throw new InvalidDataError("Bad signerId length.");
   }
-  const signerId = s.subarray(pos, pos + signerIdLen).toString("utf8");
+  const signerId = utf8Decode(s.subarray(pos, pos + signerIdLen));
   pos += signerIdLen;
 
   const createdMsNum = Number(createdMs);
@@ -221,59 +224,61 @@ export function compareOrdinal(a: string, b: string): number {
   return a.length - b.length;
 }
 
-function encodeAttributes(attrs: Readonly<Record<string, string>>): Buffer {
+function encodeAttributes(attrs: Readonly<Record<string, string>>): Uint8Array {
   const keys = Object.keys(attrs);
-  if (keys.length === 0) return Buffer.alloc(0);
+  if (keys.length === 0) return new Uint8Array(0);
   if (keys.length > 0xffff) throw new Error("too many attributes");
 
   keys.sort(compareOrdinal);
-  const encoded: Array<{ k: Buffer; v: Buffer }> = [];
+  const encoded: Array<{ k: Uint8Array; v: Uint8Array }> = [];
   let total = 2;
   for (const k of keys) {
-    const kb = Buffer.from(k, "utf8");
-    const vb = Buffer.from(attrs[k], "utf8");
+    const kb = utf8Encode(k);
+    const vb = utf8Encode(attrs[k]);
     if (kb.length > 0xffff) throw new Error("attribute key too long");
     total += 2 + kb.length + 4 + vb.length;
     encoded.push({ k: kb, v: vb });
   }
 
-  const buf = Buffer.allocUnsafe(total);
-  buf.writeUInt16BE(encoded.length, 0);
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  dv.setUint16(0, encoded.length, false);
   let pos = 2;
   for (const { k, v } of encoded) {
-    buf.writeUInt16BE(k.length, pos);
+    dv.setUint16(pos, k.length, false);
     pos += 2;
-    k.copy(buf, pos);
+    out.set(k, pos);
     pos += k.length;
-    buf.writeInt32BE(v.length, pos);
+    dv.setInt32(pos, v.length, false);
     pos += 4;
-    v.copy(buf, pos);
+    out.set(v, pos);
     pos += v.length;
   }
-  return buf;
+  return out;
 }
 
-function decodeAttributes(raw: Buffer): Record<string, string> {
+function decodeAttributes(raw: Uint8Array): Record<string, string> {
   if (raw.length === 0) return {};
   if (raw.length < 2) throw new InvalidDataError("attrs truncated");
 
-  const count = raw.readUInt16BE(0);
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const count = dv.getUint16(0, false);
   let pos = 2;
   const dict: Record<string, string> = {};
 
   for (let i = 0; i < count; i++) {
     if (raw.length - pos < 2) throw new InvalidDataError("attrs truncated");
-    const kLen = raw.readUInt16BE(pos);
+    const kLen = dv.getUint16(pos, false);
     pos += 2;
     if (raw.length - pos < kLen) throw new InvalidDataError("attrs truncated");
-    const k = raw.subarray(pos, pos + kLen).toString("utf8");
+    const k = utf8Decode(raw.subarray(pos, pos + kLen));
     pos += kLen;
 
     if (raw.length - pos < 4) throw new InvalidDataError("attrs truncated");
-    const vLen = raw.readInt32BE(pos);
+    const vLen = dv.getInt32(pos, false);
     pos += 4;
     if (vLen < 0 || raw.length - pos < vLen) throw new InvalidDataError("attrs truncated");
-    const v = raw.subarray(pos, pos + vLen).toString("utf8");
+    const v = utf8Decode(raw.subarray(pos, pos + vLen));
     pos += vLen;
 
     dict[k] = v;

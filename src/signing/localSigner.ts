@@ -10,7 +10,6 @@ import {
   slh_dsa_sha2_256f,
   slh_dsa_sha2_256s,
 } from "@noble/post-quantum/slh-dsa.js";
-import fs from "node:fs";
 import { InvalidDataError } from "../core/store.js";
 import {
   decodeOid,
@@ -217,10 +216,6 @@ export class NobleLocalVerifier implements LocalVerifier {
     const pubBlock = blocks.find((b) => b.type === "PUBLIC KEY");
     if (!pubBlock) throw new InvalidDataError("Missing PUBLIC KEY PEM block.");
     return NobleLocalVerifier.fromSpkiDer(pubBlock.der, expectedOid);
-  }
-
-  static loadFromPem(pemPath: string, expectedOid?: string): NobleLocalVerifier {
-    return NobleLocalVerifier.fromSpkiPem(fs.readFileSync(pemPath, "utf8"), expectedOid);
   }
 }
 
@@ -582,53 +577,18 @@ export class NobleLocalSigner implements LocalSigner {
     }
     throw new InvalidDataError("Missing PRIVATE KEY PEM block.");
   }
-
-  static loadFromPem(
-    privatePemPath: string,
-    options: {
-      publicPemPath?: string | null;
-      certPemPath?: string | null;
-      algorithm?: SignatureAlgorithm | null;
-    } = {},
-  ): NobleLocalSigner {
-    const privPem = fs.readFileSync(privatePemPath, "utf8");
-    let certDer: Uint8Array | null = null;
-    if (options.certPemPath) {
-      const certBlocks = parsePemBlocks(fs.readFileSync(options.certPemPath, "utf8"));
-      const certBlock = certBlocks.find(
-        (b) => b.type === "CERTIFICATE" || b.type === "X509 CERTIFICATE",
-      );
-      if (!certBlock) throw new InvalidDataError("No CERTIFICATE block in cert PEM file.");
-      certDer = certBlock.der;
-    }
-
-    return NobleLocalSigner.fromPkcs8Pem(privPem, {
-      expectedAlgorithm: options.algorithm ?? null,
-      certificateDer: certDer,
-    });
-  }
 }
 
-/** Backward-compatible aliases. */
-export const NodeCryptoLocalSigner = NobleLocalSigner;
-export const NodeCryptoLocalVerifier = NobleLocalVerifier;
-
-export class LocalSignerFactory {
+export class BrowserLocalSignerFactory {
   static generate(algorithm: SignatureAlgorithm): NobleLocalSigner {
     return NobleLocalSigner.generate(algorithm);
   }
 
-  static loadFromPem(
-    privatePemPath: string,
-    publicPemPath?: string | null,
-    certPemPath?: string | null,
-    algorithm?: SignatureAlgorithm | null,
+  static fromPkcs8Pem(
+    pem: string,
+    options: { expectedAlgorithm?: SignatureAlgorithm | null; certificateDer?: Uint8Array | null } = {},
   ): NobleLocalSigner {
-    return NobleLocalSigner.loadFromPem(privatePemPath, {
-      publicPemPath,
-      certPemPath,
-      algorithm,
-    });
+    return NobleLocalSigner.fromPkcs8Pem(pem, options);
   }
 
   static exportPrivateKeyPem(signer: LocalSigner): string {
@@ -642,8 +602,8 @@ export class LocalSignerFactory {
   }
 }
 
-export class LocalVerifierFactory {
-  static loadFromPem(pubKeyPemPath: string, signatureAlgorithmOid?: string): NobleLocalVerifier {
-    return NobleLocalVerifier.loadFromPem(pubKeyPemPath, signatureAlgorithmOid);
+export class BrowserLocalVerifierFactory {
+  static fromSpkiPem(pem: string, expectedOid?: string): NobleLocalVerifier {
+    return NobleLocalVerifier.fromSpkiPem(pem, expectedOid);
   }
 }

@@ -3,41 +3,86 @@
   "version": "0.1.0",
   "description": "Append-only Merkle Mountain Range (MMR) library and CLI for tamper-evident logs with crash recovery, segment rotation, ECDSA/EdDSA/PQC snapshot signing, RFC 3161 timestamping, and RFC 4998 Evidence Records.",
   "license": "Apache-2.0",
-  "author": "GraphDefined GmbH",
+  "author": "GraphDefined GmbH <achim.friedland@graphdefined.com>",
+  "homepage": "https://github.com/Vanaheimr/MerkleMountainRange.TS#readme",
+  "bugs": {
+    "url": "https://github.com/Vanaheimr/MerkleMountainRange.TS/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Vanaheimr/MerkleMountainRange.TS.git"
+  },
   "type": "module",
-  "main": "./dist/src/index.js",
-  "types": "./dist/src/index.d.ts",
+  "sideEffects": false,
+  "main": "./dist/node/index.js",
+  "module": "./dist/browser/index.js",
+  "types": "./dist/node/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/src/index.d.ts",
-      "import": "./dist/src/index.js"
-    }
+      "browser": {
+        "types": "./dist/browser/index.d.ts",
+        "default": "./dist/browser/index.js"
+      },
+      "node": {
+        "types": "./dist/node/index.d.ts",
+        "default": "./dist/node/index.js"
+      },
+      "types": "./dist/browser/index.d.ts",
+      "default": "./dist/browser/index.js"
+    },
+    "./browser": {
+      "types": "./dist/browser/index.d.ts",
+      "default": "./dist/browser/index.js"
+    },
+    "./node": {
+      "types": "./dist/node/index.d.ts",
+      "default": "./dist/node/index.js"
+    },
+    "./asn1": {
+      "types": "./dist/asn1/index.d.ts",
+      "default": "./dist/asn1/index.js"
+    },
+    "./package.json": "./package.json"
   },
   "bin": {
-    "vmmr": "./dist/src/cli/main.js"
+    "vmmr": "./dist/cli/main.js"
   },
   "files": [
-    "dist/src/**",
+    "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
-    "build": "tsc",
-    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
-    "lint": "eslint .",
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "build": "npm run clean && tsup",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.browser.json",
+    "lint": "eslint . --max-warnings=0",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "selftest": "npm run build && node dist/src/cli/main.js selftest"
+    "selftest": "npm run build && node dist/cli/main.js selftest",
+    "verify": "npm run typecheck && npm run lint && npm run build && npm test && npm run selftest",
+    "prepublishOnly": "npm run verify"
   },
   "engines": {
     "node": ">=24.11.0"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1",
+    "@noble/post-quantum": "^0.8.2"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.0",
     "@types/node": "^24.19.5",
     "@vitest/coverage-v8": "^5.1.2",
     "eslint": "^10.17.0",
+    "tsup": "^9.0.0",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.79.0",
     "vitest": "^5.1.2"
@@ -45,6 +90,7 @@
   "keywords": [
     "mmr",
     "merkle",
+    "merkle-mountain-range",
     "audit-log",
     "tamper-evident",
     "cryptography",
@@ -53,11 +99,7 @@
     "slh-dsa",
     "rfc3161",
     "rfc4998",
-    "ocpp"
-  ],
-  "dependencies": {
-    "@noble/curves": "^2.5.2",
-    "@noble/hashes": "^2.5.1",
-    "@noble/post-quantum": "^0.8.2"
-  }
+    "ocpp",
+    "browser"
+  ]
 }

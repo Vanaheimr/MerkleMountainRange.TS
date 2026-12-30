@@ -1,26 +1,25 @@
+/**
+ * Node.js entrypoint for `@vanaheimr/mmr`.
+ * Re-exports the complete browser-safe core plus Node.js filesystem-backed stores,
+ * SecureLog / RotatingSecureLog / AsyncSecureLog, and PEM/snapshot/ERS file helpers.
+ */
+
 export { MmrPosition } from "./core/mmrPosition.js";
 export { fixedTimeEquals, type MmrHasher, Sha256MmrHasher } from "./core/hasher.js";
-export {
-  FileMmrStore,
-  InMemoryMmrStore,
-  InvalidDataError,
-  type MmrStore,
-} from "./core/store.js";
+export { InMemoryMmrStore, InvalidDataError, type MmrStore } from "./core/store.js";
 export type {
   AppendOptions,
   AppendResult,
   MmrConsistencyProof,
   MmrInclusionProof,
+  Snapshot,
 } from "./core/proofs.js";
 export { MerkleMountainRange } from "./core/mmr.js";
 export { DefaultFrameFormat, FrameFormat } from "./core/frameFormat.js";
+
+export { FileMmrStore } from "./node/fileMmrStore.js";
 export { type Logger, ReplayProtectionStore } from "./core/replayProtectionStore.js";
-export {
-  type LogEntry,
-  SecureLog,
-  type SecureLogOpenOptions,
-  type Snapshot,
-} from "./core/secureLog.js";
+export { type LogEntry, SecureLog, type SecureLogOpenOptions } from "./core/secureLog.js";
 export {
   type RotatingAppendResult,
   RotatingSecureLog,
@@ -28,10 +27,7 @@ export {
   type RotationPolicy,
   SegmentGenesisAnchor,
 } from "./core/rotatingSecureLog.js";
-export {
-  AsyncSecureLog,
-  type AsyncSecureLogOptions,
-} from "./async/asyncSecureLog.js";
+export { AsyncSecureLog, type AsyncSecureLogOptions } from "./async/asyncSecureLog.js";
 
 export {
   type HashAlgorithmName,
@@ -47,14 +43,22 @@ export {
 } from "./signing/signatureAlgorithm.js";
 export {
   type LocalSigner,
-  LocalSignerFactory,
   type LocalVerifier,
-  LocalVerifierFactory,
   NobleLocalSigner,
   NobleLocalVerifier,
-  NodeCryptoLocalSigner,
-  NodeCryptoLocalVerifier,
 } from "./signing/localSigner.js";
+export {
+  buildNodeStandardAttributes,
+  loadSignerFromPemFile,
+  loadTrustAnchorsFromPemFile,
+  loadVerifierFromPemFile,
+  LocalSignerFactory,
+  LocalVerifierFactory,
+  readEvidenceRecordFile,
+  readSignedSnapshotFile,
+  writeEvidenceRecordFile,
+  writeSignedSnapshotFile,
+} from "./node/io.js";
 export {
   type ParsedX509Certificate,
   parseX509Certificate,

@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import { fixedTimeEquals } from "../core/hasher.js";
 import { InvalidDataError } from "../core/store.js";
 import {
@@ -232,10 +231,6 @@ export class Rfc3161TimestampClient {
       }
     }
     return certs;
-  }
-
-  static loadTrustAnchorsFromPem(pemBundlePath: string): ParsedX509Certificate[] {
-    return Rfc3161TimestampClient.parseTrustAnchorsFromPem(fs.readFileSync(pemBundlePath, "utf8"));
   }
 }
 

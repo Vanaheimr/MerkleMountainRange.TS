@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { writeExact } from "./store.js";
+import { writeExact } from "../node/fileMmrStore.js";
 
 export interface Logger {
   info?(message: string): void;

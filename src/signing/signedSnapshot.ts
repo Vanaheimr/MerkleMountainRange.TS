@@ -1,8 +1,8 @@
-import fs from "node:fs";
 import { InvalidDataError } from "../core/store.js";
+import { asciiDecode, asciiEncode, bytesEqual } from "./asn1.js";
 import { SnapshotRecord } from "./snapshotRecord.js";
 
-const SIGNED_MAGIC = Buffer.from("VHRSGN01", "ascii");
+const SIGNED_MAGIC = asciiEncode("VHRSGN01");
 
 /**
  * Snapshot with local signature and optional RFC 3161 timestamp token.
@@ -33,7 +33,7 @@ export class SignedSnapshot {
 
   serialize(): Uint8Array {
     const record = this.record.toCanonicalBytes();
-    const algBytes = Buffer.from(this.localSignatureAlgorithmOid, "ascii");
+    const algBytes = asciiEncode(this.localSignatureAlgorithmOid);
     const tsa = this.rfc3161Token ?? new Uint8Array(0);
     const cert = this.signerCertificateDer ?? new Uint8Array(0);
 
@@ -50,72 +50,68 @@ export class SignedSnapshot {
       4 +
       cert.length;
 
-    const buf = Buffer.allocUnsafe(len);
+    const out = new Uint8Array(len);
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
     let pos = 0;
-    SIGNED_MAGIC.copy(buf, pos);
+    out.set(SIGNED_MAGIC, pos);
     pos += SIGNED_MAGIC.length;
 
-    pos = writeLp(buf, pos, record);
-    pos = writeLp(buf, pos, tsa);
-    pos = writeLp(buf, pos, algBytes);
-    pos = writeLp(buf, pos, this.localSignature);
-    writeLp(buf, pos, cert);
+    pos = writeLp(out, dv, pos, record);
+    pos = writeLp(out, dv, pos, tsa);
+    pos = writeLp(out, dv, pos, algBytes);
+    pos = writeLp(out, dv, pos, this.localSignature);
+    writeLp(out, dv, pos, cert);
 
-    return new Uint8Array(buf);
+    return out;
   }
 
   static parse(bytes: Uint8Array): SignedSnapshot {
-    const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (buf.length < SIGNED_MAGIC.length || !buf.subarray(0, SIGNED_MAGIC.length).equals(SIGNED_MAGIC)) {
+    if (
+      bytes.length < SIGNED_MAGIC.length ||
+      !bytesEqual(bytes.subarray(0, SIGNED_MAGIC.length), SIGNED_MAGIC)
+    ) {
       throw new InvalidDataError("Bad signed-snapshot magic.");
     }
 
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let pos = SIGNED_MAGIC.length;
-    const r1 = readLp(buf, pos);
+    const r1 = readLp(bytes, dv, pos);
     pos = r1.nextPos;
-    const r2 = readLp(buf, pos);
+    const r2 = readLp(bytes, dv, pos);
     pos = r2.nextPos;
-    const r3 = readLp(buf, pos);
+    const r3 = readLp(bytes, dv, pos);
     pos = r3.nextPos;
-    const r4 = readLp(buf, pos);
+    const r4 = readLp(bytes, dv, pos);
     pos = r4.nextPos;
-    const r5 = readLp(buf, pos);
+    const r5 = readLp(bytes, dv, pos);
     pos = r5.nextPos;
 
-    if (pos !== buf.length) {
+    if (pos !== bytes.length) {
       throw new InvalidDataError("Unexpected trailing bytes in signed snapshot.");
     }
 
     return new SignedSnapshot({
       record: SnapshotRecord.parseCanonical(r1.data),
       rfc3161Token: r2.data.length === 0 ? null : r2.data,
-      localSignatureAlgorithmOid: Buffer.from(r3.data).toString("ascii"),
+      localSignatureAlgorithmOid: asciiDecode(r3.data),
       localSignature: r4.data,
       signerCertificateDer: r5.data.length === 0 ? null : r5.data,
     });
   }
-
-  static readFromFile(filePath: string): SignedSnapshot {
-    return SignedSnapshot.parse(new Uint8Array(fs.readFileSync(filePath)));
-  }
-
-  writeToFile(filePath: string): void {
-    fs.writeFileSync(filePath, this.serialize());
-  }
 }
 
-function writeLp(buf: Buffer, pos: number, data: Uint8Array): number {
-  buf.writeInt32BE(data.length, pos);
-  buf.set(data, pos + 4);
+function writeLp(out: Uint8Array, dv: DataView, pos: number, data: Uint8Array): number {
+  dv.setInt32(pos, data.length, false);
+  out.set(data, pos + 4);
   return pos + 4 + data.length;
 }
 
-function readLp(buf: Buffer, pos: number): { data: Uint8Array; nextPos: number } {
-  if (buf.length - pos < 4) throw new InvalidDataError("Truncated.");
-  const len = buf.readInt32BE(pos);
-  if (len < 0 || len > buf.length - pos - 4) {
+function readLp(bytes: Uint8Array, dv: DataView, pos: number): { data: Uint8Array; nextPos: number } {
+  if (bytes.length - pos < 4) throw new InvalidDataError("Truncated.");
+  const len = dv.getInt32(pos, false);
+  if (len < 0 || len > bytes.length - pos - 4) {
     throw new InvalidDataError(`Bad length ${len}.`);
   }
-  const data = Uint8Array.from(buf.subarray(pos + 4, pos + 4 + len));
+  const data = Uint8Array.from(bytes.subarray(pos + 4, pos + 4 + len));
   return { data, nextPos: pos + 4 + len };
 }

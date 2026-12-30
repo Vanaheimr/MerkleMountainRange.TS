@@ -7,13 +7,20 @@ import { fixedTimeEquals, Sha256MmrHasher } from "../core/hasher.js";
 import { MerkleMountainRange } from "../core/mmr.js";
 import { MmrPosition } from "../core/mmrPosition.js";
 import { SecureLog } from "../core/secureLog.js";
-import { FileMmrStore, InMemoryMmrStore } from "../core/store.js";
-import { EvidenceRecord } from "../signing/ers/evidenceRecord.js";
+import { InMemoryMmrStore } from "../core/store.js";
+import { FileMmrStore } from "../node/fileMmrStore.js";
 import {
+  buildNodeStandardAttributes,
+  loadTrustAnchorsFromPemFile,
   LocalSignerFactory,
   LocalVerifierFactory,
-  NodeCryptoLocalSigner,
-} from "../signing/localSigner.js";
+  readEvidenceRecordFile,
+  readSignedSnapshotFile,
+  writeEvidenceRecordFile,
+  writeSignedSnapshotFile,
+} from "../node/io.js";
+import { EvidenceRecord } from "../signing/ers/evidenceRecord.js";
+import { NobleLocalSigner } from "../signing/localSigner.js";
 import { Rfc3161TimestampClient } from "../signing/rfc3161.js";
 import {
   parseHashName,
@@ -139,7 +146,7 @@ export function runVerify(args: string[], io: CliIo = defaultIo): number {
     let snapJson: SnapshotCheckJson | undefined;
     let snapOk = true;
     if (snapshotPath) {
-      const signed = SignedSnapshot.readFromFile(snapshotPath);
+      const signed = readSignedSnapshotFile(snapshotPath);
       const rootMatch =
         signed.record.mmrSize === log.mmrSize && fixedTimeEquals(signed.record.root, localRoot);
       if (!rootMatch) {
@@ -154,10 +161,10 @@ export function runVerify(args: string[], io: CliIo = defaultIo): number {
           signed.localSignatureAlgorithmOid,
         );
         const tsaTrust = tsaTrustPath
-          ? Rfc3161TimestampClient.loadTrustAnchorsFromPem(tsaTrustPath)
+          ? loadTrustAnchorsFromPemFile(tsaTrustPath)
           : null;
         const signerTrust = signerTrustPath
-          ? Rfc3161TimestampClient.loadTrustAnchorsFromPem(signerTrustPath)
+          ? loadTrustAnchorsFromPemFile(signerTrustPath)
           : null;
         v = SnapshotVerifier.verify(signed, verifier, {
           tsaTrustAnchors: tsaTrust,
@@ -252,7 +259,7 @@ export async function runSign(args: string[], io: CliIo = defaultIo): Promise<nu
     const tsa = tsaUrl ? new Rfc3161TimestampClient(tsaUrl) : null;
     const snapshotSigner = new SnapshotSigner(signer, tsa);
     const signed = await snapshotSigner.sign(snap, signerId, { attributes: attrs });
-    signed.writeToFile(outPath);
+    writeSignedSnapshotFile(signed, outPath);
 
     logInfo(args, io, `Wrote signed snapshot to ${outPath} (${fs.statSync(outPath).size} bytes)`);
     return 0;
@@ -269,7 +276,7 @@ function buildAttributes(
 ): Record<string, string> | null {
   const dict: Record<string, string> = {};
   if (stdAttrs) {
-    Object.assign(dict, SnapshotSigner.standardAttributes({ operatorId: opId, buildHash }));
+    Object.assign(dict, buildNodeStandardAttributes({ operatorId: opId, buildHash }));
   } else {
     if (opId !== undefined) dict.operator = opId;
     if (buildHash !== undefined) dict.build_hash = buildHash;
@@ -302,13 +309,13 @@ export function runVerifySnapshot(args: string[], io: CliIo = defaultIo): number
   const checkRev = hasFlag(args, "--check-revocation");
   const json = hasFlag(args, "--json");
 
-  const signed = SignedSnapshot.readFromFile(filePath);
+  const signed = readSignedSnapshotFile(filePath);
   const verifier = LocalVerifierFactory.loadFromPem(pubKeyPath, signed.localSignatureAlgorithmOid);
   const tsaTrust = tsaTrustPath
-    ? Rfc3161TimestampClient.loadTrustAnchorsFromPem(tsaTrustPath)
+    ? loadTrustAnchorsFromPemFile(tsaTrustPath)
     : null;
   const signerTrust = signerTrustPath
-    ? Rfc3161TimestampClient.loadTrustAnchorsFromPem(signerTrustPath)
+    ? loadTrustAnchorsFromPemFile(signerTrustPath)
     : null;
 
   const v = SnapshotVerifier.verify(signed, verifier, {
@@ -414,7 +421,7 @@ export async function runErs(args: string[], io: CliIo = defaultIo): Promise<num
       const tsaUrl = getOption(rest, "--tsa");
       const hashAlg = parseHashName(getOption(rest, "--hash") ?? "sha256");
 
-      const signed = SignedSnapshot.readFromFile(snapshotPath);
+      const signed = readSignedSnapshotFile(snapshotPath);
       let er: EvidenceRecord;
       if (signed.rfc3161Token && !tsaUrl) {
         er = EvidenceRecord.fromSignedSnapshot(signed, hashAlg);
@@ -426,7 +433,7 @@ export async function runErs(args: string[], io: CliIo = defaultIo): Promise<num
         const tsa = new Rfc3161TimestampClient(tsaUrl);
         er = await EvidenceRecord.create(signed.record.toCanonicalBytes(), tsa, hashAlg);
       }
-      er.writeToFile(outPath);
+      writeEvidenceRecordFile(er, outPath);
       logInfo(rest, io, `Wrote EvidenceRecord to ${outPath} (${fs.statSync(outPath).size} bytes)`);
       return 0;
     }
@@ -439,10 +446,10 @@ export async function runErs(args: string[], io: CliIo = defaultIo): Promise<num
       }
       const tsaUrl = requiredOption(rest, "--tsa");
       const outPath = requiredOption(rest, "--out");
-      const er = EvidenceRecord.readFromFile(erPath);
+      const er = readEvidenceRecordFile(erPath);
       const tsa = new Rfc3161TimestampClient(tsaUrl);
       const renewed = await er.renewTimestamp(tsa);
-      renewed.writeToFile(outPath);
+      writeEvidenceRecordFile(renewed, outPath);
       return 0;
     }
 
@@ -459,11 +466,11 @@ export async function runErs(args: string[], io: CliIo = defaultIo): Promise<num
       const dataPath = requiredOption(rest, "--data");
       const outPath = requiredOption(rest, "--out");
 
-      const er = EvidenceRecord.readFromFile(erPath);
-      const signed = SignedSnapshot.readFromFile(dataPath);
+      const er = readEvidenceRecordFile(erPath);
+      const signed = readSignedSnapshotFile(dataPath);
       const tsa = new Rfc3161TimestampClient(tsaUrl);
       const renewed = await er.renewHashAlgorithm(signed.record.toCanonicalBytes(), hashAlg, tsa);
-      renewed.writeToFile(outPath);
+      writeEvidenceRecordFile(renewed, outPath);
       return 0;
     }
 
@@ -480,10 +487,10 @@ export async function runErs(args: string[], io: CliIo = defaultIo): Promise<num
       const checkRev = hasFlag(rest, "--check-revocation");
       const json = hasFlag(rest, "--json");
 
-      const er = EvidenceRecord.readFromFile(erPath);
-      const signed = SignedSnapshot.readFromFile(dataPath);
+      const er = readEvidenceRecordFile(erPath);
+      const signed = readSignedSnapshotFile(dataPath);
       const tsaTrust = tsaTrustPath
-        ? Rfc3161TimestampClient.loadTrustAnchorsFromPem(tsaTrustPath)
+        ? loadTrustAnchorsFromPemFile(tsaTrustPath)
         : null;
 
       const { valid, details } = er.verify(signed.record.toCanonicalBytes(), {
@@ -621,7 +628,7 @@ export async function runSelfTest(io: CliIo = defaultIo): Promise<number> {
       SignatureAlgorithm.MlDsa65,
       SignatureAlgorithm.SlhDsaSha2_128f,
     ]) {
-      const signer = NodeCryptoLocalSigner.generate(alg);
+      const signer = NobleLocalSigner.generate(alg);
       const ss = new SnapshotSigner(signer);
       const signed = await ss.sign(snap, "selftest@vanaheimr", {
         attributes: { operator: "alice", host: "cp42" },

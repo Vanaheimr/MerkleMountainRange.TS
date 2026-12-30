@@ -1,4 +1,13 @@
 /**
+ * Point-in-time snapshot of an MMR state.
+ */
+export interface Snapshot {
+  readonly mmrSize: bigint;
+  readonly leafCount: bigint;
+  readonly root: Uint8Array;
+}
+
+/**
  * Result of an append operation: index, position, and hash of the new leaf,
  * updated MMR size, and resulting root hash.
  */
