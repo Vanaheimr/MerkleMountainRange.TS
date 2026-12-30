@@ -44,7 +44,9 @@ jobs:
         run: npm run selftest
 
       - name: Pack tarball
-        run: npm pack --pack-destination ./artifacts
+        run: |
+          node -e "require('node:fs').mkdirSync('artifacts', { recursive: true })"
+          npm pack --pack-destination ./artifacts
 
       - name: Upload nightly package artifact
         if: always()

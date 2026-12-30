@@ -1,5 +1,9 @@
 # Merkle Mountain Range for TypeScript / Node.js
 
+[![CI](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/ci.yml)
+[![Nightly](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/nightly.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.TS/actions/workflows/nightly.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 Wire-format compatible TypeScript port of [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET) for tamper-evident append-only logs with zero runtime dependencies (powered by Node.js `node:crypto`, including native ECDSA, Ed25519/Ed448, ML-DSA, and SLH-DSA on OpenSSL 3.5+).
 
 ## Features
