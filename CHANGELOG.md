@@ -2,6 +2,27 @@
 
 All notable changes to `@vanaheimr/mmr` are documented in this file.
 
+## [0.2.0] - 2026-12-30
+
+### Added
+- **Hybrid Classical + Post-Quantum Signatures (`VHRHYB01`)**: Full support for all 8 composite hybrid algorithms (22 algorithms total) combining classical ECDSA/EdDSA with FIPS 204 ML-DSA and FIPS 205 SLH-DSA using dual-signature verification and domain-separated `VHRHYB01` pre-images:
+  - `HybridEd25519MlDsa44`, `HybridEcdsaP256MlDsa44`
+  - `HybridEd25519MlDsa65`, `HybridEcdsaP384MlDsa65`
+  - `HybridEd448MlDsa87`, `HybridEcdsaP521MlDsa87`
+  - `HybridEd25519SlhDsaSha2_128f`, `HybridEcdsaP256SlhDsaSha2_128f`
+- **Portable Proofs & Expanded `vmmr` CLI**:
+  - `vmmr prove` & `vmmr verify-proof` exchanging canonical `VHRPRF01` JSON inclusion and consistency proofs across `.NET`, TypeScript, Rust, and browser verifiers.
+  - `vmmr append`, `vmmr verify-chain`, and `vmmr check-vectors` (validating frozen conformance vectors).
+- **Cross-Process Writer File Locking**: `DirectoryWriterLock` (`.vmmr.lock`) protecting single-writer `SecureLog` and `RotatingSecureLog` directories against concurrent multi-process writes.
+- **Browser ASN.1 Subpath Export**: Added `@vanaheimr/mmr/asn1` browser-safe export alongside `@vanaheimr/mmr/browser` and `@vanaheimr/mmr/node`.
+- **Real Headless Chromium Browser E2E Test**: `npm run test:browser` (`tests/browser-e2e.mjs`) verifying `dist/browser/index.js` directly inside Chromium.
+- **`prepare` Script & Release Workflow**: Added `prepare: "tsup"` for git dependencies and `.github/workflows/release.yml` for tag-based verification and releases.
+
+### Security & Hardening
+- **Read-Only CLI Verification by Default**: `info`, `verify`, and `verify-chain` open logs read-only without mutating files on disk; recovery requires explicit `--recover`.
+- **Fail-Closed Revocation Check**: `--check-revocation` now fails closed instead of silently ignoring unimplemented checks.
+- **X.509 / RFC 3161 / RFC 4998 ERS Hardening**: Stricter ASN.1 bounds, chain/EKU/lifetime validation, symlink traversal protection, atomic `ReplayProtectionStore` persistence, `RotatingSecureLog` segment-gap rejection, and `VHRSNAP1` raw-bytes preservation.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

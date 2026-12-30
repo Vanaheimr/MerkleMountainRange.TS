@@ -54,6 +54,13 @@ describe("Browser-safe entrypoint (src/browser.ts & dist/browser/index.js)", () 
     hSigner2.close();
   });
 
+  it("exports PACKAGE_VERSION matching package.json", () => {
+    const pkgPath = path.resolve(import.meta.dirname, "../package.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { name: string; version: string };
+    expect(browserApi.PACKAGE_NAME).toBe(pkg.name);
+    expect(browserApi.PACKAGE_VERSION).toBe(pkg.version);
+  });
+
   it("built dist/browser/index.js contains zero node: imports or Buffer references", () => {
     const bundlePath = path.resolve(import.meta.dirname, "../dist/browser/index.js");
     if (!fs.existsSync(bundlePath)) return; // skipped only before first build

@@ -58,6 +58,9 @@ jobs:
       - name: Run real headless Chromium browser E2E test
         run: npm run test:browser
 
+      - name: Run CLI self-tests
+        run: npm run selftest
+
       - name: Pack tarball and compute SHA256SUMS.txt
         run: |
           mkdir -p artifacts
